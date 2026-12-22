@@ -4386,9 +4386,9 @@ impl App {
         });
     }
 
-    /// «УСКОРИТЬ СИСТЕМУ»: применяет безопасные твики (только бесполезные фоновые
-    /// функции, реклама, телеметрия, диагностика), очищает TEMP / D3DSCache /
-    /// NVIDIA DXCache и сбрасывает кэш ОЗУ (standby list).
+    /// «УСКОРИТЬ СИСТЕМУ»: только применяет безопасные твики из белого списка
+    /// `BOOST_TWEAKS` (фоновая активность, реклама, телеметрия, диагностика).
+    /// Файлы и кэш ОЗУ не трогает — для очистки есть «Очистить всё» ниже.
     fn spawn_boost(&mut self) {
         if self.boost_busy {
             return;
@@ -4397,16 +4397,6 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let report = tweaks::apply_boost_tweaks();
-
-            let mut freed = 0u64;
-            let mut errs = 0u32;
-            for path in [sys::temp_dir(), sys::paths_d3d(), sys::paths_nv()] {
-                let (f, e) = sys::clean_dir(&path);
-                freed += f;
-                errs += e;
-            }
-            let ram = sys::purge_standby_list();
-
             let mut parts: Vec<String> = Vec::new();
             if report.applied > 0 {
                 parts.push(format!("применено безопасных твиков: {}", report.applied));
@@ -4416,22 +4406,13 @@ impl App {
             if report.failed > 0 {
                 parts.push(format!("не удалось применить твиков: {}", report.failed));
             }
-            parts.push(format!("очищено {}", cleanup::fmt_bytes(freed)));
-            if errs > 0 {
-                parts.push(format!("пропущено занятых файлов: {}", errs));
+            if report.needs_reboot {
+                parts.push("часть твиков заработает после перезагрузки".to_string());
             }
-            let result = match ram {
-                Ok(()) => {
-                    parts.push("кэш ОЗУ сброшен".to_string());
-                    if report.needs_reboot {
-                        parts.push("часть твиков заработает после перезагрузки".to_string());
-                    }
-                    Ok(format!("Система ускорена: {}", parts.join(" · ")))
-                }
-                Err(e) => {
-                    parts.push(format!("кэш ОЗУ не сброшен: {}", e));
-                    Err(format!("Система ускорена не полностью: {}", parts.join(" · ")))
-                }
+            let result = if report.failed == 0 {
+                Ok(format!("Система ускорена: {}", parts.join(" · ")))
+            } else {
+                Err(format!("Система ускорена не полностью: {}", parts.join(" · ")))
             };
             let _ = tx.send(Msg::BoostDone(result));
         });
@@ -5162,7 +5143,7 @@ impl App {
                     })
                     .inner
                     .on_hover_text(
-                        "Применить безопасные твики (реклама, телеметрия, фоновые задачи, Microsoft Store и т.п.), очистить ОЗУ и кэши",
+                        "Применить безопасные твики (реклама, телеметрия, фоновые задачи, Microsoft Store и т.п.). Файлы и кэш ОЗУ не затрагиваются",
                     )
                     .clicked()
                 {
