@@ -4427,6 +4427,146 @@ fn apply_wpbt(on: bool) -> Result<(), String> {
     }
 }
 
+// ============================================================
+//  Кнопка «УСКОРИТЬ СИСТЕМУ»: только безопасные твики
+// ============================================================
+
+/// Целевое состояние твика при ускорении.
+#[derive(Clone, Copy)]
+pub enum BoostTarget {
+    /// Тумблер: `true` — применить (для positive = false это отключение функции,
+    /// для positive = true — включение полезной функции).
+    Toggle(bool),
+    /// Выпадающий список: записать указанное значение.
+    Choice(u32),
+}
+
+pub struct BoostTweak {
+    pub title: &'static str,
+    pub target: BoostTarget,
+}
+
+/// Белый список для BOOST: отключаем только бесполезные фоновые функции,
+/// рекламу, телеметрию и диагностику. Сюда сознательно НЕ входят:
+/// обновления Windows и драйверов, Defender/AMSI/Spectre/HDCP, индексация,
+/// SysMain, HAGS, группировка служб, права приложений, геолокация, языковые
+/// задачи и обслуживание HDD — то, что может сломать систему или нужные функции.
+pub const BOOST_TWEAKS: &[BoostTweak] = &[
+    // --- Базовое: фоновая активность и реклама ---
+    BoostTweak { title: "Автообновление карт", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Автообновление приложений магазина", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Оптимизация доставки", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Работа UWP приложений в фоне", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Ускорение запуска и фоновая работа Edge", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Игровой режим", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Диагностические события", target: BoostTarget::Toggle(true) },
+    // --- Кастомизация: визуальный шум и навязчивые функции ---
+    BoostTweak { title: "Уменьшить визуальные эффекты", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Прозрачность Windows", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Сжатие фона рабочего стола", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Результаты из интернета в Поиске", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "WebView2 для Поиска", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Customer Experience", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Рекомендуемые приложения в меню Пуск", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Spotlight", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Скрыть наиболее используемые приложения", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Отслеживание недавно открытых документов", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Ускорить запуск Windows", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Сбор текстовых сообщений и рукописного ввода", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Обратная связь при вводе", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Запись действий", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Лента активности", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Доступ сайтов к списку языков", target: BoostTarget::Toggle(true) },
+    // --- Приватность: телеметрия, отчёты и CEIP ---
+    BoostTweak { title: "Службы телеметрии", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "CEIP/SQM", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Телеметрия влияния приложения", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Телеметрия в политике сбора данных", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Телеметрия лицензии", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Отчет об ошибках Windows (WER)", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Inventory Collector", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Телеметрия Dot Net", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Телеметрия PowerShell", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Телеметрия веб-камеры", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Задача оценки совместимости Microsoft Compatibility Appraiser", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Обновление данных CEIP", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Напоминание о приложениях для улучшения производительности", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Задачи CEIP", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Обратная связь Windows и диагностика", target: BoostTarget::Toggle(true) },
+    // --- Задачи планировщика: только явно лишние ---
+    BoostTweak { title: "Задачи Windows Insider (Flighting)", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Карты и локация", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Мобильная сеть", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Авто-проверка производительности", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Microsoft Store", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Задачи для анализа", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Задачи для диагностики", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Удалённое управление", target: BoostTarget::Toggle(true) },
+    BoostTweak { title: "Обновление политики", target: BoostTarget::Toggle(true) },
+    // --- Разное: безопасные настройки производительности ---
+    BoostTweak { title: "NetworkThrottlingIndex", target: BoostTarget::Choice(0xFFFF_FFFF) },
+    BoostTweak { title: "SystemResponsiveness", target: BoostTarget::Choice(10) },
+    BoostTweak { title: "LargeSystemCache", target: BoostTarget::Toggle(false) },
+    BoostTweak { title: "Power Throttling", target: BoostTarget::Toggle(true) },
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct BoostReport {
+    pub applied: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub needs_reboot: bool,
+    pub errors: Vec<String>,
+}
+
+/// Применяет безопасные твики из `BOOST_TWEAKS`. Уже применённые пропускает.
+/// Блокирующая функция — вызывать из фонового потока.
+pub fn apply_boost_tweaks() -> BoostReport {
+    let mut report = BoostReport::default();
+    for spec in BOOST_TWEAKS {
+        let Some(t) = TWEAKS.iter().find(|t| t.title == spec.title) else {
+            report.failed += 1;
+            report.errors.push(format!("{}: твик не найден", spec.title));
+            continue;
+        };
+        let result: Result<bool, String> = match (spec.target, t.kind) {
+            (BoostTarget::Toggle(target), TweakKind::Toggle) => {
+                let Some(current) = (t.read)() else {
+                    report.skipped += 1;
+                    continue;
+                };
+                if current == target {
+                    report.skipped += 1;
+                    continue;
+                }
+                (t.apply)(target).map(|()| true)
+            }
+            (BoostTarget::Choice(target), TweakKind::Choice { read, apply, .. }) => {
+                if read() == target {
+                    report.skipped += 1;
+                    continue;
+                }
+                apply(target).map(|()| true)
+            }
+            _ => Err("неверный тип цели для твика".to_string()),
+        };
+        match result {
+            Ok(true) => {
+                report.applied += 1;
+                if t.needs_reboot {
+                    report.needs_reboot = true;
+                }
+            }
+            Ok(false) => report.skipped += 1,
+            Err(e) => {
+                report.failed += 1;
+                report.errors.push(format!("{}: {}", t.title, e));
+            }
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4859,6 +4999,155 @@ mod tests {
             sys::invalidate_task_cache();
             assert_eq!(read_state(t), Some(initial), "{}: после отката", title);
         }
+    }
+
+    /// Белый список BOOST: все твики существуют, типы целей совпадают, нет
+    /// предупреждающих и опасных твиков (безопасность, обновления, службы и т.п.).
+    #[test]
+    fn boost_set_is_safe() {
+        assert_eq!(BOOST_TWEAKS.len(), 51);
+        let mut seen = std::collections::HashSet::new();
+        for spec in BOOST_TWEAKS {
+            let t = TWEAKS
+                .iter()
+                .find(|t| t.title == spec.title)
+                .unwrap_or_else(|| panic!("твик из BOOST не найден: {}", spec.title));
+            assert!(seen.insert(spec.title), "дубль в BOOST: {}", spec.title);
+            assert!(!t.warn, "предупреждающий твик в BOOST: {}", spec.title);
+            assert!(!t.in_cat("Безопасность"), "твик безопасности в BOOST: {}", spec.title);
+            match (spec.target, t.kind) {
+                (BoostTarget::Toggle(_), TweakKind::Toggle) => {}
+                (BoostTarget::Choice(_), TweakKind::Choice { .. }) => {}
+                _ => panic!("{}: тип цели не совпадает с типом твика", spec.title),
+            }
+        }
+        let forbidden = [
+            "Приостановить Обновления Windows",
+            "Автообновление драйверов при запуске системы",
+            "Индексация",
+            "SysMain (Prefetch, Superfetch...)",
+            "HAGS",
+            "Группировка служб (svchosts.exe)",
+            "Отключение дефендера Windows",
+            "AMSI",
+            "Автошифрование",
+            "Spectre v2",
+            "HDCP",
+            "Поставщик местоположения Windows",
+            "Синхронизация в облаке",
+            "Установка и удаление языков",
+            "Задачи, связанные с HDD",
+            "Windows Platform Binary Table",
+            "TSX",
+        ];
+        for title in forbidden {
+            assert!(!seen.contains(title), "опасный/неподходящий твик в BOOST: {}", title);
+        }
+    }
+
+    /// Живая проверка BOOST: применяет все безопасные твики, проверяет целевые
+    /// состояния и возвращает исходные значения. Запуск вручную:
+    /// `cargo test --release live_boost_roundtrip -- --ignored --nocapture`
+    #[test]
+    #[ignore = "применяет безопасные твики BOOST и возвращает исходное состояние; запускать вручную"]
+    fn live_boost_roundtrip() {
+        #[derive(Clone, Copy)]
+        enum Init {
+            Toggle(Option<bool>),
+            Choice(u32),
+        }
+        let mut initial: Vec<(&'static str, Init)> = Vec::new();
+        for spec in BOOST_TWEAKS {
+            let t = TWEAKS
+                .iter()
+                .find(|t| t.title == spec.title)
+                .expect("твик BOOST");
+            match (spec.target, t.kind) {
+                (BoostTarget::Toggle(_), TweakKind::Toggle) => {
+                    initial.push((t.title, Init::Toggle((t.read)())));
+                }
+                (BoostTarget::Choice(_), TweakKind::Choice { read, .. }) => {
+                    initial.push((t.title, Init::Choice(read())));
+                }
+                _ => panic!("{}: неверный тип", t.title),
+            }
+        }
+
+        let report = apply_boost_tweaks();
+        println!(
+            "BOOST: применено {}, пропущено {}, ошибок {}",
+            report.applied, report.skipped, report.failed
+        );
+        for e in &report.errors {
+            println!("  ошибка: {}", e);
+        }
+        assert_eq!(report.failed, 0, "ошибки применения: {:?}", report.errors);
+
+        for spec in BOOST_TWEAKS {
+            let t = TWEAKS
+                .iter()
+                .find(|t| t.title == spec.title)
+                .expect("твик BOOST");
+            match (spec.target, t.kind) {
+                (BoostTarget::Toggle(target), TweakKind::Toggle) => {
+                    assert_eq!(
+                        (t.read)(),
+                        Some(target),
+                        "{}: цель BOOST не достигнута",
+                        t.title
+                    );
+                }
+                (BoostTarget::Choice(target), TweakKind::Choice { read, .. }) => {
+                    assert_eq!(read(), target, "{}: цель BOOST не достигнута", t.title);
+                }
+                _ => {}
+            }
+        }
+
+        // Возвращаем исходные значения всех твиков.
+        let mut restore_errors: Vec<String> = Vec::new();
+        for (title, init) in &initial {
+            let t = TWEAKS
+                .iter()
+                .find(|t| t.title == *title)
+                .expect("твик BOOST");
+            let res = match (init, t.kind) {
+                (Init::Toggle(Some(v)), TweakKind::Toggle) => {
+                    if (t.read)() != Some(*v) {
+                        (t.apply)(*v)
+                    } else {
+                        Ok(())
+                    }
+                }
+                (Init::Toggle(None), TweakKind::Toggle) => Ok(()),
+                (Init::Choice(v), TweakKind::Choice { apply, .. }) => apply(*v),
+                _ => Ok(()),
+            };
+            if let Err(e) = res {
+                restore_errors.push(format!("{}: {}", title, e));
+            }
+        }
+        assert!(
+            restore_errors.is_empty(),
+            "ошибки восстановления: {:?}",
+            restore_errors
+        );
+        for (title, init) in &initial {
+            let t = TWEAKS
+                .iter()
+                .find(|t| t.title == *title)
+                .expect("твик BOOST");
+            match (init, t.kind) {
+                (Init::Toggle(v), TweakKind::Toggle) => {
+                    assert_eq!((t.read)(), *v, "{}: состояние не восстановлено", title);
+                }
+                (Init::Choice(v), TweakKind::Choice { read, .. }) => {
+                    assert_eq!(read(), *v, "{}: значение не восстановлено", title);
+                }
+                _ => {}
+            }
+        }
+        println!("BOOST: исходные значения всех {} твиков восстановлены", initial.len());
     }
 
     /// Категория «Разное»: 8 твиков по порядку, у всех заполнены тексты и иконки.
