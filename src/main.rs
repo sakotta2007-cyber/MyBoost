@@ -184,6 +184,7 @@ enum Msg {
     CleanupDone(cleanup::CleanupReport),
     ApplyEvent(ApplyEvent),
     Action(Result<String, String>),
+    BoostDone(Result<String, String>),
     Update(update::UpdateEvent),
     PowerSchemes(Result<Vec<power::PowerScheme>, String>),
     PowerAction(Result<String, String>),
@@ -389,6 +390,8 @@ struct App {
     svc_selected: Option<String>,
     svc_action_busy: bool,
     toast: Option<(String, Instant, bool)>,
+    /// Выполняется кнопка «УСКОРИТЬ СИСТЕМУ» (очистка ОЗУ и кэшей).
+    boost_busy: bool,
     /// История загрузки ЦП, % (60 точек).
     cpu_history: VecDeque<f64>,
     /// История использования ОЗУ, % (60 точек).
@@ -704,6 +707,15 @@ fn fmt_mb(mb: f64) -> String {
         format!("{:.2} ГБ", mb / 1024.0)
     } else {
         format!("{:.0}", mb)
+    }
+}
+
+/// Размер с единицами измерения: «18 МБ» или «1.25 ГБ».
+fn fmt_size_mb(mb: f64) -> String {
+    if mb >= 1024.0 {
+        format!("{:.2} ГБ", mb / 1024.0)
+    } else {
+        format!("{} МБ", fmt_mb(mb))
     }
 }
 
@@ -2455,6 +2467,7 @@ impl App {
             svc_selected: None,
             svc_action_busy: false,
             toast: None,
+            boost_busy: false,
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             ram_history: VecDeque::with_capacity(HISTORY_LEN),
             update: UpdateUi::default(),
@@ -4349,26 +4362,59 @@ impl App {
         });
     }
 
-    fn spawn_cleanup(&self, which: u8) {
+    /// Быстрая очистка всех трёх категорий с «Главной» (TEMP, D3DSCache, NVIDIA DXCache).
+    fn spawn_cleanup_all(&self) {
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let (label, path) = match which {
-                0 => ("TEMP", sys::temp_dir()),
-                1 => ("D3DSCache", sys::paths_d3d()),
-                _ => ("NVIDIA DXCache", sys::paths_nv()),
-            };
-            let (freed, errs) = sys::clean_dir(&path);
+            let mut freed = 0u64;
+            let mut errs = 0u32;
+            for path in [sys::temp_dir(), sys::paths_d3d(), sys::paths_nv()] {
+                let (f, e) = sys::clean_dir(&path);
+                freed += f;
+                errs += e;
+            }
             let msg = format!(
-                "{}: очищено {:.1} МБ{}",
-                label,
-                freed as f64 / 1_048_576.0,
+                "Быстрая очистка: освобождено {}{}",
+                cleanup::fmt_bytes(freed),
                 if errs > 0 {
-                    format!(" (пропущено занятых: {})", errs)
+                    format!(" (пропущено занятых файлов: {})", errs)
                 } else {
                     String::new()
                 }
             );
             let _ = tx.send(Msg::Action(Ok(msg)));
+        });
+    }
+
+    /// «УСКОРИТЬ СИСТЕМУ»: сброс кэша ОЗУ (standby list) и очистка TEMP / D3DSCache / NVIDIA DXCache.
+    fn spawn_boost(&mut self) {
+        if self.boost_busy {
+            return;
+        }
+        self.boost_busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut freed = 0u64;
+            let mut errs = 0u32;
+            for path in [sys::temp_dir(), sys::paths_d3d(), sys::paths_nv()] {
+                let (f, e) = sys::clean_dir(&path);
+                freed += f;
+                errs += e;
+            }
+            let ram = sys::purge_standby_list();
+            let result = match ram {
+                Ok(()) => Ok(format!(
+                    "Система ускорена: очищено {} · кэш ОЗУ сброшен{}",
+                    cleanup::fmt_bytes(freed),
+                    if errs > 0 {
+                        format!(" · пропущено занятых файлов: {}", errs)
+                    } else {
+                        String::new()
+                    }
+                )),
+                Err(e) => Err(format!("не удалось сбросить кэш ОЗУ: {}", e)),
+            };
+            let _ = tx.send(Msg::BoostDone(result));
         });
     }
 
@@ -4601,6 +4647,16 @@ impl App {
                     }
                     // Перечитываем список схем и обновляем план питания на «Главной».
                     self.spawn_power_schemes();
+                    self.spawn_system(true);
+                    self.last_slow = Instant::now();
+                    ctx.request_repaint();
+                }
+                Msg::BoostDone(res) => {
+                    self.boost_busy = false;
+                    match res {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(format!("Ошибка ускорения: {}", e), true),
+                    }
                     self.spawn_system(true);
                     self.last_slow = Instant::now();
                     ctx.request_repaint();
@@ -4912,7 +4968,8 @@ impl App {
         let card_h = 150.0;
         let cpu_badge = format!("{:.0}%", info.cpu_load_pct);
         let ram_badge = format!("{:.0}%", ram_frac * 100.0);
-        let disk_badge = format!("{:.0}%", info.disk_free_pct);
+        // Бейдж показывает процент занятости диска — как у ЦП и ОЗУ.
+        let disk_badge = format!("{:.0}%", disk_used_frac * 100.0);
         let os_short = short_os(&info.os_name);
         let os_main = os_short.split(" · ").next().unwrap_or("Windows").to_string();
         let os_build = os_short
@@ -5010,18 +5067,20 @@ impl App {
         let disabled = self.services.iter().filter(|s| s.start == "Disabled").count();
         let threads: u32 = self.procs.iter().map(|p| p.threads).sum();
         let mut go_tweaks = false;
+        let mut boost_clicked = false;
+        let boost_busy = self.boost_busy;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
 
-            // --- Donut Chart «Индекс оптимизации» ---
+            // --- Hero-блок: компактный «Индекс оптимизации» + BOOST в один клик ---
             card(ui, card_frame_pad(18.0), |ui| {
                 ui.set_width((left_w - 36.0).max(10.0));
-                ui.set_min_height(222.0);
+                ui.set_min_height(236.0);
                 section_title(ui, regular::SLIDERS_HORIZONTAL, "ИНДЕКС ОПТИМИЗАЦИИ");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = 14.0;
                     widgets::donut_chart(
                         ui,
                         "home_score",
@@ -5032,63 +5091,95 @@ impl App {
                             status: score_level(score),
                             from: grad_from,
                             to: grad_to,
-                            size: 142.0,
+                            size: 104.0,
                         },
                     );
                     ui.vertical(|ui| {
-                        ui.add_space(22.0);
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new(score_detail(score))
-                                .font(font_bold(15.5))
+                                .font(font_bold(14.5))
                                 .color(TEXT),
                         );
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Активно твиков").size(11.5).color(MUTED));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(
-                                RichText::new(format!("{} из {}", done, total))
-                                    .font(font_bold(21.0))
-                                    .color(TEXT),
-                            );
-                        });
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Активно твиков").size(11.0).color(MUTED));
+                        ui.label(
+                            RichText::new(format!("{} из {}", done, total))
+                                .font(font_bold(19.0))
+                                .color(TEXT),
+                        );
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(format!(
                                 "Осталось включить: {}",
                                 total.saturating_sub(done)
                             ))
-                            .size(12.0)
+                            .size(11.0)
                             .color(MUTED),
                         );
                     });
                 });
-                ui.add_space(8.0);
-                let btn = egui::Button::new(
-                    RichText::new(format!("{}  Настроить оптимизацию", regular::SLIDERS_HORIZONTAL))
-                        .size(13.0)
+                ui.add_space(10.0);
+                let boost_label = if boost_busy {
+                    format!("{}  УСКОРЕНИЕ…", regular::LIGHTNING)
+                } else {
+                    format!("{}  УСКОРИТЬ СИСТЕМУ", regular::LIGHTNING)
+                };
+                let boost_btn = egui::Button::new(
+                    RichText::new(boost_label)
+                        .font(font_bold(14.5))
                         .color(Color32::WHITE),
                 )
                 .fill(ACCENT)
                 .stroke(Stroke::new(1.0, ACCENT_LIGHT))
-                .corner_radius(CornerRadius::same(9));
+                .corner_radius(CornerRadius::same(10));
                 if ui
-                    .add_sized([ui.available_width(), 32.0], btn)
+                    .add_enabled_ui(!boost_busy, |ui| {
+                        ui.add_sized([ui.available_width(), 44.0], boost_btn)
+                    })
+                    .inner
+                    .on_hover_text(
+                        "Очистить ОЗУ (кэш ожидания) и кэши TEMP, D3DSCache, NVIDIA DXCache",
+                    )
                     .clicked()
                 {
-                    go_tweaks = true;
+                    boost_clicked = true;
                 }
+                ui.add_space(7.0);
+                ui.vertical_centered(|ui| {
+                    let link = egui::Button::new(
+                        RichText::new(format!(
+                            "{}  Настроить твики ({}/{})",
+                            regular::SLIDERS_HORIZONTAL,
+                            done,
+                            total
+                        ))
+                        .size(12.5)
+                        .color(ACCENT_LIGHT),
+                    )
+                    .frame(false);
+                    let resp = ui.add(link);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        go_tweaks = true;
+                    }
+                });
             });
 
             // --- Сводка состояния системы ---
             card(ui, card_frame_pad(18.0), |ui| {
                 ui.set_width((right_w - 36.0).max(10.0));
-                ui.set_min_height(222.0);
+                ui.set_min_height(236.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 section_title(ui, regular::PULSE, "СОСТОЯНИЕ СИСТЕМЫ");
-                info_row(ui, "Операционная система", &short_os(&info.os_name));
-                info_row(ui, "Процессор", &short_cpu(&info.cpu_name));
                 info_row(ui, "Видеокарта", &info.gpu_name);
+                info_row(
+                    ui,
+                    "Загрузка видеокарты (GPU)",
+                    &format!("{:.0}%", info.gpu_load_pct),
+                );
                 info_row(ui, "План питания", &info.power_plan);
                 info_row(
                     ui,
@@ -5108,6 +5199,15 @@ impl App {
                 info_row(ui, "Автозагрузка", &format!("{} элем.", self.startup.len()));
                 info_row(
                     ui,
+                    "Свободная / кэшированная ОЗУ",
+                    &format!(
+                        "{:.1} / {:.1} ГБ",
+                        info.ram_free_mb / 1024.0,
+                        info.ram_cached_mb / 1024.0
+                    ),
+                );
+                info_row(
+                    ui,
                     "Выделено памяти (commit)",
                     &format!(
                         "{:.1} / {:.1} ГБ",
@@ -5125,67 +5225,78 @@ impl App {
                 );
             });
         });
+        if boost_clicked {
+            self.spawn_boost();
+        }
         if go_tweaks {
             self.page = Page::Tweaks;
             self.reload_tweaks();
         }
         ui.add_space(14.0);
 
+        // --- Быстрая очистка: одна широкая панель ---
         section_title(ui, regular::BROOM, "БЫСТРАЯ ОЧИСТКА");
         ui.add_space(6.0);
-        let mut which: Option<u8> = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let w = ((ui.available_width() - 24.0) / 3.0).floor();
-            let items = [
-                (0u8, regular::FOLDER, "TEMP", "Временные файлы", info.temp_mb),
-                (1, regular::DESKTOP, "D3DSCache", "Кэш шейдеров DirectX", info.d3d_mb),
-                (2, regular::HARD_DRIVES, "NVIDIA DXCache", "Кэш шейдеров NVIDIA", info.nv_mb),
-            ];
-            for (idx, icon, title, desc, mb) in items {
-                card(ui, card_frame_pad(14.0), |ui| {
-                    ui.set_width((w - 28.0).max(10.0));
+        let total_mb = info.temp_mb + info.d3d_mb + info.nv_mb;
+        let quick_w = ui.available_width();
+        let mut quick_all = false;
+        card(ui, card_frame_pad(16.0), |ui| {
+            ui.set_width((quick_w - 32.0).max(10.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(icon_rect, CornerRadius::same(12), tint(ACCENT, 30));
+                ui.painter().text(
+                    icon_rect.center(),
+                    Align2::CENTER_CENTER,
+                    regular::BROOM,
+                    widgets::icon_font(20.0),
+                    ACCENT_LIGHT,
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 11.0;
-                        let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(icon_rect, CornerRadius::same(10), tint(ACCENT, 28));
-                        ui.painter().text(
-                            icon_rect.center(),
-                            Align2::CENTER_CENTER,
-                            icon,
-                            widgets::icon_font(18.0),
-                            ACCENT_LIGHT,
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(fmt_size_mb(total_mb))
+                                .font(font_bold(21.0))
+                                .color(CYAN),
                         );
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(RichText::new(title).font(font_bold(14.5)).color(TEXT));
-                            ui.label(RichText::new(desc).size(11.5).color(MUTED));
-                            ui.label(
-                                RichText::new(format!("{} МБ", fmt_mb(mb)))
-                                    .font(font_bold(16.5))
-                                    .color(CYAN),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let btn = egui::Button::new(
-                                RichText::new(format!("{}  Очистить", regular::TRASH))
-                                    .size(12.5)
-                                    .color(TEXT),
-                            )
-                            .fill(Color32::from_rgb(30, 35, 48))
-                            .stroke(Stroke::new(1.0, LINE))
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(btn).clicked() {
-                                which = Some(idx);
-                            }
-                        });
+                        ui.label(
+                            RichText::new("мусора можно очистить")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
                     });
+                    ui.label(
+                        RichText::new(format!(
+                            "TEMP {}  •  D3D {}  •  NVIDIA {}",
+                            fmt_size_mb(info.temp_mb),
+                            fmt_size_mb(info.d3d_mb),
+                            fmt_size_mb(info.nv_mb)
+                        ))
+                        .size(11.5)
+                        .color(MUTED),
+                    );
                 });
-            }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{}  Очистить всё", regular::TRASH))
+                            .font(font_bold(13.0))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT)
+                    .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                    .corner_radius(CornerRadius::same(9));
+                    if ui.add_sized([168.0, 38.0], btn).clicked() {
+                        quick_all = true;
+                    }
+                });
+            });
         });
-        if let Some(w) = which {
-            self.spawn_cleanup(w);
+        if quick_all {
+            self.spawn_cleanup_all();
             self.set_toast("Очистка выполняется…", false);
         }
     }

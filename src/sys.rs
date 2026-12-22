@@ -17,7 +17,9 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+};
 use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, GetSystemTimes, OpenProcess, OpenProcessToken,
@@ -662,8 +664,14 @@ pub struct SystemInfo {
     pub os_name: String,
     pub cpu_name: String,
     pub gpu_name: String,
+    /// Загрузка видеокарты, 0–100 % (nvidia-smi или WMI GPU Engine).
+    pub gpu_load_pct: f32,
     pub ram_total_mb: f64,
     pub ram_used_mb: f64,
+    /// Свободная (доступная) физическая память, МБ.
+    pub ram_free_mb: f64,
+    /// Кэшированная память (системный кэш), МБ.
+    pub ram_cached_mb: f64,
     pub commit_used_mb: f64,
     pub commit_total_mb: f64,
     pub uptime_secs: u64,
@@ -942,6 +950,58 @@ pub fn run_ps(script: &str) -> String {
     }
 }
 
+/// Свободная и кэшированная память в МБ через `GetPerformanceInfo` (быстро, без WMI).
+fn performance_memory_mb() -> (f64, f64) {
+    unsafe {
+        let mut pi: PERFORMANCE_INFORMATION = std::mem::zeroed();
+        pi.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+        if GetPerformanceInfo(&mut pi, pi.cb) != 0 && pi.PageSize > 0 {
+            let mb_per_page = pi.PageSize as f64 / 1_048_576.0;
+            return (
+                pi.PhysicalAvailable as f64 * mb_per_page,
+                pi.SystemCache as f64 * mb_per_page,
+            );
+        }
+    }
+    (0.0, 0.0)
+}
+
+/// Загрузка GPU в процентах: быстро через `nvidia-smi`, иначе через WMI GPU Engine.
+fn gpu_load_pct() -> f32 {
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let smi_path = Path::new(&sysroot)
+        .join("System32")
+        .join("nvidia-smi.exe");
+    let smi = if smi_path.is_file() {
+        smi_path.to_string_lossy().into_owned()
+    } else {
+        "nvidia-smi.exe".to_string()
+    };
+    if let Ok((true, out)) = run_hidden(
+        &smi,
+        &[
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+    ) {
+        if let Some(line) = out.lines().find(|l| !l.trim().is_empty()) {
+            let token = line.split(',').next().unwrap_or("").trim();
+            if let Ok(v) = token.parse::<f32>() {
+                return v.clamp(0.0, 100.0);
+            }
+        }
+    }
+    let raw = run_ps(
+        "(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | Measure-Object -Property UtilizationPercentage -Sum).Sum",
+    );
+    raw.trim()
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(0.0)
+        .clamp(0.0, 100.0)
+}
+
 pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
     let mut ram_total_mb = 0.0;
     let mut ram_used_mb = 0.0;
@@ -991,13 +1051,18 @@ pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
     } else {
         0.0
     };
+    let (ram_free_mb, ram_cached_mb) = performance_memory_mb();
+    let gpu_load_pct = gpu_load_pct();
 
     let mut info = SystemInfo {
         os_name: String::new(),
         cpu_name: String::new(),
         gpu_name: String::new(),
+        gpu_load_pct,
         ram_total_mb,
         ram_used_mb,
+        ram_free_mb,
+        ram_cached_mb,
         commit_used_mb,
         commit_total_mb,
         uptime_secs,
