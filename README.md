@@ -272,6 +272,14 @@ build.cmd
 - `rustup component list` ругается на манифест (установка чинилась вручную), но `rustc`/`cargo`/`ld`/`dlltool` работают. `rustup update` без необходимости не запускать.
 - Версии зафиксированы в `Cargo.lock` (`eframe/egui 0.38.1`, `egui-phosphor 0.15.0`, `winreg 0.52`, `windows-sys 0.59`, `serde_json 1`).
 
+## Сайт
+
+В папке `site/` — статический лендинг MyBoost: возможности, скриншоты разделов, описание встроенных обновлений, скачивание последнего релиза и FAQ. Без сборщика и внешних CDN.
+
+- Локальный запуск: `site\serve.cmd` → **http://localhost:8080/** (мини-сервер на PowerShell, Python/Node и права администратора не нужны; другой порт — `site\serve.cmd -Port 8090`).
+- Страница сама запрашивает последний релиз через GitHub API и подставляет версию, дату, размер, ссылку на `MyBoost.exe`, SHA-256 и список изменений. Если API недоступен, используются запасные данные версии `0.1.0` из `site/js/main.js`.
+- Публикация: достаточно выложить содержимое `site/` на любой статический хостинг (GitHub Pages, Cloudflare Pages, Netlify, nginx). Подробнее — `site/README.md`.
+
 ## Структура проекта
 
 ```
@@ -280,6 +288,7 @@ C:\Programki\MyBoost\
 ├─ build.cmd          сборка release + копирование exe
 ├─ publish.cmd        сборка + git push + GitHub Release текущей версии
 ├─ Cargo.toml, Cargo.lock
+├─ site\              статический сайт-лендинг: index.html, css\, js\, assets\, serve.cmd/ps1
 ├─ src\
 │  ├─ main.rs         egui-интерфейс: палитра, стили, страницы, фоновые потоки
 │  ├─ widgets.rs      кастомные виджеты: title bar, Donut Chart, спарклайн, Toggle Switch, ручки resize

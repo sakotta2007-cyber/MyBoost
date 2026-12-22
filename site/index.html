@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MyBoost — панель управления и оптимизации Windows</title>
+  <meta name="description" content="MyBoost — лёгкая панель оптимизации Windows: 83 твика, диспетчер процессов и служб, очистка мусора, выпиливание приложений и обновления прямо из приложения. Один exe, без установки.">
+  <meta name="theme-color" content="#111318">
+  <meta property="og:title" content="MyBoost — панель управления и оптимизации Windows">
+  <meta property="og:description" content="83 твика, очистка, диспетчер, выпиливание приложений и встроенные обновления. Один exe для Windows 10 и 11.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="assets/myboost.ico" sizes="any">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <!-- Иконочный спрайт (без внешних зависимостей) -->
+  <svg class="svg-sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.27-.01-1.17-.02-2.12-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.69 1.25 3.35.96.1-.75.4-1.25.72-1.54-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.59.23 2.76.11 3.05.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.39-5.27 5.68.41.35.78 1.05.78 2.12 0 1.53-.01 2.76-.01 3.14 0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h9m4 0h3M4 12h3m4 0h9M4 18h11m4 0h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m8.8 12.1 2.2 2.2 4.2-4.4"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.2 18a9 9 0 1 1 15.6 0"/><path d="m12 14 4-4.5"/><circle cx="12" cy="15" r="1.5"/></symbol>
+    <symbol id="i-broom" viewBox="0 0 24 24"><path d="m14 4 6 6M12.5 5.5l6 6M4 20l3.2-8.3 5.1 5.1L4 20Zm5.2-5.2 3.3-3.3"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4.3 7.6 7.7 4.3 7.7-4.3M12 12v9M8.2 5L16 9.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v3.5h3.5M4 13a8 8 0 0 0 14.9 3M20 19v-3.5h-3.5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.2 12.3 2.6 2.6 5-5.2"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h16m0 0-6-6m6 6-6 6"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m11 3 1.7 4.6L17 9l-4.3 1.4L11 15l-1.7-4.6L5 9l4.3-1.4L11 3ZM18.5 14l.9 2.3 2.1.7-2.1.7-.9 2.3-.9-2.3-2.1-.7 2.1-.7.9-2.3ZM5 16l.7 1.8 1.8.7-1.8.7L5 21l-.7-1.8-1.8-.7 1.8-.7L5 16Z"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5M12 14.5v2.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-8.5 8.5M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/></symbol>
+    <symbol id="i-windows" viewBox="0 0 24 24"><path d="M3.5 5.5 11 4.4v7.1H3.5V5.5Zm8.5-1.3 8.5-1.3v8.6H12V4.2ZM3.5 12.5H11v7.1l-7.5-1.1v-6Zm8.5 0h8.5v8.6L12 19.8v-7.3Z"/></symbol>
+  </svg>
+
+  <div class="bg-decor" aria-hidden="true">
+    <div class="bg-glow bg-glow-1"></div>
+    <div class="bg-glow bg-glow-2"></div>
+    <div class="bg-grid"></div>
+  </div>
+
+  <header class="site-header" id="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="MyBoost — на главную">
+        <img src="assets/logo.png" alt="" width="36" height="36">
+        <span class="brand-name">MyBoost</span>
+        <span class="brand-version" data-version>v0.1.0</span>
+      </a>
+
+      <nav class="nav" id="nav" aria-label="Основная навигация">
+        <a href="#features">Возможности</a>
+        <a href="#screens">Интерфейс</a>
+        <a href="#updates">Обновления</a>
+        <a href="#download">Скачать</a>
+        <a href="#faq">Вопросы</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="icon-btn" href="https://github.com/sakotta2007-cyber/MyBoost" target="_blank" rel="noopener" aria-label="Исходный код на GitHub" title="GitHub">
+          <svg class="icon icon-fill"><use href="#i-github"/></svg>
+        </a>
+        <a class="btn btn-primary btn-sm header-cta" href="#download">
+          <svg class="icon"><use href="#i-download"/></svg>
+          Скачать
+        </a>
+        <button class="icon-btn menu-toggle" id="menu-toggle" type="button" aria-label="Открыть меню" aria-expanded="false" aria-controls="nav">
+          <svg class="icon menu-icon-open"><use href="#i-menu"/></svg>
+          <svg class="icon menu-icon-close"><use href="#i-x"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <span class="pill">
+            <span class="pill-dot"></span>
+            Версия <span data-version-short>0.1.0</span> уже доступна
+          </span>
+          <h1>Windows, настроенный<br><span class="grad">под максимум</span></h1>
+          <p class="lead">
+            MyBoost — лёгкая панель управления и оптимизации Windows: понятные твики, диспетчер процессов и служб, очистка мусора и выпиливание лишних приложений. Один exe — без установки и лишних вопросов.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary btn-lg" data-download-link href="https://github.com/sakotta2007-cyber/MyBoost/releases/download/v0.1.0/MyBoost.exe">
+              <svg class="icon"><use href="#i-download"/></svg>
+              <span>Скачать для Windows</span>
+              <span class="btn-meta" data-size>13,6 МБ</span>
+            </a>
+            <a class="btn btn-ghost btn-lg" href="#features">
+              Возможности
+              <svg class="icon"><use href="#i-arrow-right"/></svg>
+            </a>
+          </div>
+          <ul class="hero-points">
+            <li><svg class="icon"><use href="#i-check"/></svg> Без установки</li>
+            <li><svg class="icon"><use href="#i-check"/></svg> Windows 10 / 11 x64</li>
+            <li><svg class="icon"><use href="#i-check"/></svg> Обновления внутри приложения</li>
+          </ul>
+        </div>
+
+        <div class="hero-visual">
+          <div class="shot-glow" aria-hidden="true"></div>
+          <div class="shot-frame hero-shot">
+            <img src="assets/screens/home.png" alt="Главная страница MyBoost: загрузка ЦП, ОЗУ и диска, индекс оптимизации и быстрая очистка" width="1220" height="810">
+          </div>
+          <div class="float-card float-card-1">
+            <div class="float-num">83</div>
+            <div class="float-label">твика<br>оптимизации</div>
+          </div>
+          <div class="float-card float-card-2">
+            <span class="float-icon"><svg class="icon"><use href="#i-refresh"/></svg></span>
+            <div>
+              <strong>Автообновления</strong>
+              <span>прямо из приложения</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="container stats-row" aria-label="Ключевые цифры">
+        <div class="stat"><strong>83</strong><span>твика в 4 категориях</span></div>
+        <div class="stat"><strong>22</strong><span>категории очистки</span></div>
+        <div class="stat"><strong>1</strong><span>exe без установщика</span></div>
+        <div class="stat"><strong>0 ₽</strong><span>бесплатно и без рекламы</span></div>
+      </div>
+    </section>
+
+    <!-- FEATURES -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Возможности</span>
+          <h2>Всё для быстрой настройки Windows</h2>
+          <p>MyBoost собирает нужные инструменты в одном тёмном окне и не требует изучать реестр вручную.</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon"><use href="#i-sliders"/></svg></span>
+            <h3>Тонкая настройка</h3>
+            <p>83 твика в категориях «Базовое», «Кастомизация», «Приватность» и «Безопасность»: от визуальных эффектов и телеметрии до служб и планировщика.</p>
+            <ul class="feature-list">
+              <li>Понятные описания и статус каждого твика</li>
+              <li>Очередь изменений и кнопка «Применить»</li>
+              <li>Принудительное включение и откат</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon"><use href="#i-shield"/></svg></span>
+            <h3>Безопасные изменения</h3>
+            <p>Перед применением выбранных твиков автоматически создаётся точка восстановления Windows. Если что-то пошло не так — систему можно откатить.</p>
+            <ul class="feature-list">
+              <li>Изменения применяются только по кнопке</li>
+              <li>Наглядный прогресс по каждому пункту</li>
+              <li>Подсказка, если нужна перезагрузка</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon"><use href="#i-gauge"/></svg></span>
+            <h3>Диспетчер</h3>
+            <p>Процессы, службы Windows и автозагрузка в одной вкладке. Смотрите нагрузку, завершайте процессы и управляйте типом запуска служб.</p>
+            <ul class="feature-list">
+              <li>Поиск по имени и PID, обновление в реальном времени</li>
+              <li>Запуск, остановка и автозапуск служб</li>
+              <li>Реестр, папки, задачи и службы автозагрузки</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon"><use href="#i-broom"/></svg></span>
+            <h3>Очистка мусора</h3>
+            <p>22 категории: временные файлы, кэши браузеров и видеокарт, Windows Update, журналы, дампы и остатки удалённых программ.</p>
+            <ul class="feature-list">
+              <li>Подсчёт размера перед очисткой</li>
+              <li>Учёт возраста файлов и масок</li>
+              <li>Очистка категории, группы или всего сразу</li>
+            </ul>
+          </article>
+
+          <article class="feature-card">
+            <span class="feature-icon"><svg class="icon"><use href="#i-box"/></svg></span>
+            <h3>Выпиливание приложений</h3>
+            <p>Удаление обычных программ и приложений из Microsoft Store вместе с остатками: папками, ярлыками, ключами реестра, службами и задачами.</p>
+            <ul class="feature-list">
+              <li>Отдельно системные и обычные приложения</li>
+              <li>Штатный деинсталлятор + чистка хвостов</li>
+              <li>Подробный отчёт после удаления</li>
+            </ul>
+          </article>
+
+          <article class="feature-card feature-card-accent">
+            <span class="feature-icon"><svg class="icon"><use href="#i-refresh"/></svg></span>
+            <h3>Обновления из приложения</h3>
+            <p>MyBoost сам проверяет новые версии на GitHub. Скачивание и установка происходят внутри приложения — не нужно заново искать и качать exe.</p>
+            <ul class="feature-list">
+              <li>Тихая проверка при запуске</li>
+              <li>Прогресс загрузки и проверка целостности</li>
+              <li>Установка и перезапуск в один клик</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- SHOWCASE -->
+    <section class="section section-alt" id="screens">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Интерфейс</span>
+          <h2>Посмотрите, как это выглядит</h2>
+          <p>Тёмная графитовая тема, контурные иконки, карточки и всё самое нужное на расстоянии одного клика.</p>
+        </div>
+
+        <div class="showcase">
+          <div class="showcase-tabs" role="tablist" aria-label="Разделы MyBoost">
+            <button class="showcase-tab is-active" type="button" role="tab" aria-selected="true" data-tab="optimization">Оптимизация</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-tab="dispatcher">Диспетчер</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-tab="tools">Инструменты</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-tab="home">Главная</button>
+          </div>
+
+          <div class="showcase-body">
+            <div class="showcase-shot">
+              <div class="shot-frame">
+                <img id="showcase-img" src="assets/screens/optimization.png" alt="Раздел «Оптимизация» в MyBoost" width="1220" height="810">
+              </div>
+            </div>
+            <div class="showcase-info" role="tabpanel">
+              <h3 id="showcase-title">Оптимизация</h3>
+              <p id="showcase-text">Выбирайте нужные твики и применяйте их одной кнопкой. Карточки показывают текущее состояние, а перед применением создаётся точка восстановления Windows.</p>
+              <ul class="check-list" id="showcase-list">
+                <li>4 категории и 83 твика</li>
+                <li>Свёрнутые карточки с понятными описаниями</li>
+                <li>Очередь изменений: «Будет применено» до нажатия «Применить»</li>
+                <li>Кнопки принудительного включения и отключения</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- UPDATES -->
+    <section class="section" id="updates">
+      <div class="container updates-grid">
+        <div class="updates-copy">
+          <span class="eyebrow">Обновления</span>
+          <h2>Обновляйтесь, не переустанавливая программу</h2>
+          <p class="section-lead">Новые версии публикуются в GitHub Releases. MyBoost сам проверяет их при запуске, а установка происходит прямо в приложении.</p>
+
+          <ol class="steps">
+            <li>
+              <span class="step-num">1</span>
+              <div><strong>Проверка при запуске</strong><span>Если вышла новая версия, на «Главной» появится плашка, а внизу слева загорится пункт «Обновления».</span></div>
+            </li>
+            <li>
+              <span class="step-num">2</span>
+              <div><strong>Загрузка с прогрессом</strong><span>Файл скачивается в фоне, проверяется размер и SHA-256. Загрузку видно в окне обновлений.</span></div>
+            </li>
+            <li>
+              <span class="step-num">3</span>
+              <div><strong>Установка и перезапуск</strong><span>MyBoost сам подменит exe и запустится заново — настройки и данные останутся на месте.</span></div>
+            </li>
+          </ol>
+        </div>
+
+        <div class="update-card" aria-label="Как выглядит обновление">
+          <div class="update-card-head">
+            <span class="update-card-icon"><svg class="icon"><use href="#i-refresh"/></svg></span>
+            <div>
+              <strong>Обновления MyBoost</strong>
+              <span>Обновления загружаются с GitHub Releases</span>
+            </div>
+          </div>
+          <div class="update-mock">
+            <div class="update-mock-title">
+              <svg class="icon"><use href="#i-download"/></svg>
+              Доступно обновление <span data-version-short>0.1.0</span>
+            </div>
+            <div class="update-mock-sub">У вас старая версия → новая версия · 13,6 МБ</div>
+            <div class="update-progress"><span></span></div>
+            <div class="update-mock-status">
+              <svg class="icon"><use href="#i-check-circle"/></svg>
+              Загрузка завершена — приложение перезапустится автоматически
+            </div>
+            <div class="update-mock-btn">Скачать и установить</div>
+          </div>
+          <p class="update-card-note">Текущая версия · <a href="#download">скачать последний релиз</a> или посмотреть <a href="https://github.com/sakotta2007-cyber/MyBoost/releases" target="_blank" rel="noopener">все релизы на GitHub</a>.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- DOWNLOAD -->
+    <section class="section section-alt" id="download">
+      <div class="container">
+        <div class="download-panel">
+          <div class="download-main">
+            <span class="eyebrow">Скачать</span>
+            <div class="download-title-row">
+              <h2>MyBoost для Windows</h2>
+              <span class="version-badge" data-version>v0.1.0</span>
+            </div>
+            <p class="section-lead">Один файл <code>MyBoost.exe</code> — без установщика, зависимостей и фоновых служб. Запустите его, подтвердите права администратора и пользуйтесь.</p>
+
+            <div class="download-actions">
+              <a class="btn btn-primary btn-lg" data-download-link href="https://github.com/sakotta2007-cyber/MyBoost/releases/download/v0.1.0/MyBoost.exe">
+                <svg class="icon"><use href="#i-download"/></svg>
+                <span>Скачать MyBoost.exe</span>
+                <span class="btn-meta" data-size>13,6 МБ</span>
+              </a>
+              <a class="btn btn-ghost btn-lg" href="https://github.com/sakotta2007-cyber/MyBoost/releases" target="_blank" rel="noopener">
+                Все релизы
+                <svg class="icon"><use href="#i-external"/></svg>
+              </a>
+            </div>
+
+            <ul class="req-list">
+              <li><svg class="icon"><use href="#i-windows"/></svg><span><strong>Windows 10</strong> (1803+) или <strong>Windows 11</strong>, 64-бит</span></li>
+              <li><svg class="icon"><use href="#i-shield"/></svg><span>Права администратора для применения твиков и работы со службами</span></li>
+              <li><svg class="icon"><use href="#i-refresh"/></svg><span>Интернет нужен только для проверки обновлений</span></li>
+            </ul>
+
+            <p class="download-warning">
+              <svg class="icon"><use href="#i-lock"/></svg>
+              <span>Файл не подписан цифровым сертификатом, поэтому SmartScreen может предупредить при первом запуске. Нажмите «Подробнее» → «Выполнить в любом случае».</span>
+            </p>
+          </div>
+
+          <aside class="release-box" aria-label="Информация о последнем релизе">
+            <div class="release-box-head">
+              <div>
+                <span class="release-label">Последний релиз</span>
+                <strong class="release-tag" data-version>v0.1.0</strong>
+              </div>
+              <span class="release-status" id="release-status">с GitHub</span>
+            </div>
+
+            <dl class="release-meta">
+              <div><dt>Дата выхода</dt><dd data-release-date>22 декабря 2026</dd></div>
+              <div><dt>Размер</dt><dd data-size>13,6 МБ</dd></div>
+              <div><dt>Платформа</dt><dd>Windows x64</dd></div>
+            </dl>
+
+            <div class="release-notes">
+              <span class="release-label">Что нового</span>
+              <div class="release-notes-body" id="release-notes">
+                <p>Первый публичный релиз MyBoost: 83 твика оптимизации, диспетчер процессов и служб, очистка по 22 категориям, выпиливание приложений и встроенный обновлятор.</p>
+              </div>
+            </div>
+
+            <div class="sha-box">
+              <span class="release-label">SHA-256</span>
+              <div class="sha-row">
+                <code id="sha256">02e3a20a67307647760566b80ad46f5733d0a4c391ffcbf98008ff34589e5b83</code>
+                <button class="copy-btn" id="copy-sha" type="button" aria-label="Скопировать SHA-256" title="Скопировать">
+                  <svg class="icon"><use href="#i-copy"/></svg>
+                </button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section class="section" id="faq">
+      <div class="container faq-wrap">
+        <div class="section-head">
+          <span class="eyebrow">Вопросы и ответы</span>
+          <h2>Коротко о важном</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>
+              <span>Это безопасно?</span>
+              <svg class="icon faq-chevron"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="faq-body">
+              <p>MyBoost не отправляет ваши данные наружу. Твики применяются только по кнопке «Применить», а перед этим создаётся точка восстановления Windows. Любое изменение можно откатить, выключив твик и применив его снова.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Почему программа просит права администратора?</span>
+              <svg class="icon faq-chevron"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="faq-body">
+              <p>Большинство настроек Windows хранятся в системном реестре и службах. Без прав администратора их нельзя изменить, поэтому MyBoost запрашивает повышение прав при запуске.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Как выходят обновления?</span>
+              <svg class="icon faq-chevron"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="faq-body">
+              <p>Новые версии публикуются в <a href="https://github.com/sakotta2007-cyber/MyBoost/releases" target="_blank" rel="noopener">GitHub Releases</a>. При запуске MyBoost проверяет последний релиз; если версия новее, в окне «Обновления» появится кнопка «Скачать и установить». Файл загрузится, проверится и заменит старый exe с перезапуском приложения.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Первую версию тоже можно обновить из приложения?</span>
+              <svg class="icon faq-chevron"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="faq-body">
+              <p>Первую версию нужно один раз скачать с этой страницы или со страницы релиза. Все последующие обновления уже станут приходить внутри приложения.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>SmartScreen ругается на файл — это нормально?</span>
+              <svg class="icon faq-chevron"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="faq-body">
+              <p>Да, exe пока не подписан платным сертификатом, и Windows может показать синее окно «Система Windows защитила ваш компьютер». Нажмите «Подробнее» → «Выполнить в любом случае». Скачивать файл стоит только со страницы релизов этого репозитория.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>Где посмотреть исходный код?</span>
+              <svg class="icon faq-chevron"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="faq-body">
+              <p>Проект открыт на GitHub: <a href="https://github.com/sakotta2007-cyber/MyBoost" target="_blank" rel="noopener">sakotta2007-cyber/MyBoost</a>. Там же лежат исходники на Rust, инструкция по сборке и все релизы.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <img src="assets/logo.png" alt="" width="32" height="32">
+          <span class="brand-name">MyBoost</span>
+        </a>
+        <p>Панель управления и оптимизации Windows. Бесплатно, без рекламы и телеметрии.</p>
+      </div>
+      <div class="footer-links">
+        <div>
+          <span class="footer-title">Проект</span>
+          <a href="#features">Возможности</a>
+          <a href="#updates">Обновления</a>
+          <a href="#download">Скачать</a>
+        </div>
+        <div>
+          <span class="footer-title">GitHub</span>
+          <a href="https://github.com/sakotta2007-cyber/MyBoost" target="_blank" rel="noopener">Исходный код</a>
+          <a href="https://github.com/sakotta2007-cyber/MyBoost/releases" target="_blank" rel="noopener">Релизы</a>
+          <a href="https://github.com/sakotta2007-cyber/MyBoost/issues" target="_blank" rel="noopener">Сообщить о проблеме</a>
+        </div>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <span>© <span id="year">2026</span> MyBoost. Проект не связан с Microsoft.</span>
+      <span>Сделано на Rust + egui · <span data-version>v0.1.0</span></span>
+    </div>
+  </footer>
+
+  <script src="js/main.js"></script>
+</body>
+</html>
