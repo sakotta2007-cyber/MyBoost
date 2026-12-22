@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cleanup;
+mod power;
 mod sys;
 mod tweaks;
 mod uninstall;
@@ -88,14 +89,17 @@ fn page_title(page: Page) -> &'static str {
         .unwrap_or("MyBoost")
 }
 
-/// Категории вкладки «Оптимизация»: «Базовое», «Кастомизация», «Приватность»
-/// и «Безопасность». Пункт «Все твики» рисуется отдельно (первым). Вкладки
-/// «Панель Nvidia», «Фоновая активность» и «Устройства» убраны.
+/// Категория «Электропитание» — не твики, а отдельная панель управления схемами.
+const POWER_CAT: &str = "Электропитание";
+
+/// Категории вкладки «Оптимизация»: «Базовое», «Кастомизация», «Приватность»,
+/// «Безопасность» и «Электропитание». Пункт «Все твики» рисуется отдельно (первым).
 const TWEAK_CATS: &[(&str, &str)] = &[
     ("Базовое", regular::WRENCH),
     ("Кастомизация", regular::PAINT_BRUSH),
     ("Приватность", regular::USER),
     ("Безопасность", regular::SHIELD_CHECK),
+    (POWER_CAT, regular::BATTERY_CHARGING_VERTICAL),
 ];
 
 /// Ширина панели слева в свёрнутом (только иконки) и раскрытом виде.
@@ -176,6 +180,41 @@ enum Msg {
     ApplyEvent(ApplyEvent),
     Action(Result<String, String>),
     Update(update::UpdateEvent),
+    PowerSchemes(Result<Vec<power::PowerScheme>, String>),
+    PowerAction(Result<String, String>),
+}
+
+/// Состояние вкладки «Электропитание».
+struct PowerUi {
+    /// Схемы электропитания из Windows.
+    schemes: Vec<power::PowerScheme>,
+    /// Ошибка последней загрузки списка.
+    load_error: Option<String>,
+    /// Идёт чтение списка схем.
+    loading: bool,
+    /// Выполняется действие (выбрать / удалить / импортировать).
+    busy: bool,
+    /// Раскрытые описания в блоке «Схемы питания для импорта».
+    expanded_templates: HashSet<&'static str>,
+}
+
+impl Default for PowerUi {
+    fn default() -> Self {
+        Self {
+            schemes: Vec::new(),
+            load_error: None,
+            loading: false,
+            busy: false,
+            expanded_templates: HashSet::new(),
+        }
+    }
+}
+
+/// Действие со схемами электропитания (выполняется в фоновом потоке).
+enum PowerActionKind {
+    Select(String, String),
+    Delete(String, String),
+    Import(&'static power::PowerTemplate),
 }
 
 /// Состояние встроенного обновлятора (GitHub Releases).
@@ -292,6 +331,8 @@ struct App {
     ram_history: VecDeque<f64>,
     /// Встроенный обновлятор.
     update: UpdateUi,
+    /// Вкладка «Электропитание» в разделе «Оптимизация».
+    power: PowerUi,
 }
 
 fn app_icon() -> std::sync::Arc<egui::viewport::IconData> {
@@ -2182,8 +2223,10 @@ impl App {
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             ram_history: VecDeque::with_capacity(HISTORY_LEN),
             update: UpdateUi::default(),
+            power: PowerUi::default(),
         };
         app.reload_tweaks();
+        app.spawn_power_schemes();
         app.spawn_system(true);
         app.proc_busy = true;
         app.spawn_processes();
@@ -2402,6 +2445,271 @@ impl App {
                 self.update.auto_install = false;
                 self.update.error = Some(format!("Не удалось запустить установку: {}", e));
             }
+        }
+    }
+
+    // ---------- электропитание ----------
+
+    /// Загружает список схем электропитания Windows в фоне.
+    fn spawn_power_schemes(&mut self) {
+        if self.power.loading {
+            return;
+        }
+        self.power.loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = power::list_schemes();
+            let _ = tx.send(Msg::PowerSchemes(res));
+        });
+    }
+
+    /// Запускает действие со схемой в фоне (выбрать / удалить / импортировать).
+    fn spawn_power_action(&mut self, kind: PowerActionKind) {
+        if self.power.busy {
+            return;
+        }
+        self.power.busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = match &kind {
+                PowerActionKind::Select(guid, name) => power::set_active_scheme(guid)
+                    .map(|()| format!("Активная схема: {}", name)),
+                PowerActionKind::Delete(guid, name) => {
+                    power::delete_scheme(guid).map(|()| format!("Схема удалена: {}", name))
+                }
+                PowerActionKind::Import(tpl) => power::import_scheme(tpl.guid)
+                    .map(|()| format!("Схема импортирована: {}", tpl.title)),
+            };
+            let _ = tx.send(Msg::PowerAction(res));
+        });
+    }
+
+    /// Правая колонка категории «Электропитание»: список схем и импорт шаблонов.
+    fn power_panel(&mut self, ui: &mut Ui) {
+        let busy = self.power.loading || self.power.busy;
+        let mut select_req: Option<(String, String)> = None;
+        let mut delete_req: Option<(String, String)> = None;
+        let mut import_req: Option<&'static power::PowerTemplate> = None;
+        let mut toggle_tpl: Option<&'static str> = None;
+
+        ScrollArea::vertical()
+            .id_salt("power_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(err) = &self.power.load_error {
+                    Frame::new()
+                        .fill(Color32::from_rgb(52, 28, 32))
+                        .stroke(Stroke::new(1.0, RED))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(regular::WARNING)
+                                        .font(widgets::icon_font(14.0))
+                                        .color(RED),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Не удалось загрузить схемы: {}",
+                                            err
+                                        ))
+                                        .size(12.5)
+                                        .color(TEXT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                if self.power.schemes.is_empty() {
+                    if self.power.loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Загрузка схем электропитания…")
+                                    .size(13.0)
+                                    .color(MUTED),
+                            );
+                        });
+                    } else if self.power.load_error.is_none() {
+                        ui.label(
+                            RichText::new("Схемы электропитания не найдены.")
+                                .size(13.0)
+                                .color(MUTED),
+                        );
+                    }
+                }
+
+                // Существующие схемы: название, отметка активной, «Выбрать» и «Удалить».
+                for scheme in &self.power.schemes {
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&scheme.name).size(13.5).color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let del_btn = egui::Button::new(
+                                        RichText::new("Удалить").size(12.0).color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(228, 64, 72))
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(8));
+                                    if ui
+                                        .add_enabled_ui(!busy, |ui| {
+                                            ui.add_sized([84.0, 28.0], del_btn)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        delete_req =
+                                            Some((scheme.guid.clone(), scheme.name.clone()));
+                                    }
+                                    let sel_btn = egui::Button::new(
+                                        RichText::new("Выбрать").size(12.0).color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(45, 107, 255))
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(8));
+                                    if ui
+                                        .add_enabled_ui(!busy, |ui| {
+                                            ui.add_sized([84.0, 28.0], sel_btn)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        select_req =
+                                            Some((scheme.guid.clone(), scheme.name.clone()));
+                                    }
+                                    if scheme.active {
+                                        ui.label(
+                                            RichText::new("Активная схема")
+                                                .size(12.5)
+                                                .color(Color32::from_rgb(86, 132, 255)),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("Схемы питания для импорта")
+                        .font(font_bold(15.0))
+                        .color(TEXT),
+                );
+                ui.add_space(8.0);
+
+                // Шаблоны для импорта: иконка, название с кареткой и кнопка «Импорт».
+                for tpl in power::TEMPLATES {
+                    let expanded = self.power.expanded_templates.contains(tpl.id);
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(regular::BATTERY_VERTICAL_FULL)
+                                        .font(widgets::icon_font(17.0))
+                                        .color(TEXT),
+                                );
+                                let title_btn = egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  {}",
+                                        tpl.title,
+                                        if expanded {
+                                            regular::CARET_UP
+                                        } else {
+                                            regular::CARET_DOWN
+                                        }
+                                    ))
+                                    .size(13.5)
+                                    .color(TEXT),
+                                )
+                                .frame(false);
+                                let resp = ui.add(title_btn);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    toggle_tpl = Some(tpl.id);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let imp_btn = egui::Button::new(
+                                        RichText::new("Импорт")
+                                            .font(font_bold(12.0))
+                                            .color(Color32::from_rgb(104, 137, 255)),
+                                    )
+                                    .fill(Color32::from_rgb(17, 20, 28))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(70, 110, 255)))
+                                    .corner_radius(CornerRadius::same(8));
+                                    if ui
+                                        .add_enabled_ui(!busy, |ui| {
+                                            ui.add_sized([86.0, 30.0], imp_btn)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        import_req = Some(tpl);
+                                    }
+                                });
+                            });
+                            if expanded {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tpl.desc).size(12.0).color(MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+            });
+
+        if let Some(id) = toggle_tpl {
+            if !self.power.expanded_templates.remove(id) {
+                self.power.expanded_templates.insert(id);
+            }
+        }
+        if let Some((guid, name)) = select_req {
+            self.spawn_power_action(PowerActionKind::Select(guid, name));
+        }
+        if let Some((guid, name)) = delete_req {
+            let active = self
+                .power
+                .schemes
+                .iter()
+                .any(|s| s.guid == guid && s.active);
+            if active {
+                self.set_toast(
+                    "Нельзя удалить активную схему — сначала выберите другую",
+                    true,
+                );
+            } else if self.power.schemes.len() <= 1 {
+                self.set_toast("Нельзя удалить единственную схему электропитания", true);
+            } else {
+                self.spawn_power_action(PowerActionKind::Delete(guid, name));
+            }
+        }
+        if let Some(tpl) = import_req {
+            self.spawn_power_action(PowerActionKind::Import(tpl));
         }
     }
 
@@ -2642,6 +2950,31 @@ impl App {
                             }
                         }
                     }
+                    ctx.request_repaint();
+                }
+                Msg::PowerSchemes(res) => {
+                    self.power.loading = false;
+                    self.power.busy = false;
+                    match res {
+                        Ok(list) => {
+                            self.power.schemes = list;
+                            self.power.load_error = None;
+                        }
+                        Err(e) => {
+                            self.power.load_error = Some(e);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::PowerAction(res) => {
+                    match res {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(format!("Ошибка: {}", e), true),
+                    }
+                    // Перечитываем список схем и обновляем план питания на «Главной».
+                    self.spawn_power_schemes();
+                    self.spawn_system(true);
+                    self.last_slow = Instant::now();
                     ctx.request_repaint();
                 }
                 Msg::Action(res) => {
@@ -3277,6 +3610,14 @@ impl App {
         let avail_h = ui.available_height().max(240.0);
         let right_w = (avail_w - TWEAK_CAT_W - TWEAK_CAT_GAP).max(260.0);
         let selected_cat = self.tweak_cat;
+        let is_power = selected_cat == Some(POWER_CAT);
+        if is_power
+            && self.power.schemes.is_empty()
+            && !self.power.loading
+            && self.power.load_error.is_none()
+        {
+            self.spawn_power_schemes();
+        }
         let rich = matches!(
             selected_cat,
             Some("Базовое")
@@ -3287,10 +3628,12 @@ impl App {
         let job_active = self.apply_job.is_some();
         let pending_count = self.pending_tweaks.len();
 
-        // Слева — только непустые категории из референса (порядок как в BoosterX).
+        // Слева — категории твиков и отдельная панель «Электропитание».
         let cats: Vec<(&'static str, &'static str)> = TWEAK_CATS
             .iter()
-            .filter(|(cat, _)| self.tweak_rows.iter().any(|r| r.t.in_cat(cat)))
+            .filter(|(cat, _)| {
+                *cat == POWER_CAT || self.tweak_rows.iter().any(|r| r.t.in_cat(cat))
+            })
             .copied()
             .collect();
 
@@ -3341,11 +3684,14 @@ impl App {
                         ui.add_space(6.0);
 
                         for (cat, icon) in &cats {
-                            let count = self
-                                .tweak_rows
-                                .iter()
-                                .filter(|r| r.t.in_cat(cat))
-                                .count();
+                            let count = if *cat == POWER_CAT {
+                                self.power.schemes.len()
+                            } else {
+                                self.tweak_rows
+                                    .iter()
+                                    .filter(|r| r.t.in_cat(cat))
+                                    .count()
+                            };
                             let resp = widgets::category_item(
                                 ui,
                                 icon,
@@ -3440,19 +3786,24 @@ impl App {
                         );
                         ui.label(RichText::new(title).font(font_bold(16.0)).color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Включено {} из {}",
-                                    enabled,
-                                    visible.len()
-                                ))
-                                .size(12.0)
-                                .color(MUTED),
-                            );
+                            let summary = if is_power {
+                                if self.power.schemes.is_empty() && self.power.loading {
+                                    "Загрузка…".to_string()
+                                } else {
+                                    format!("Схем: {}", self.power.schemes.len())
+                                }
+                            } else {
+                                format!("Включено {} из {}", enabled, visible.len())
+                            };
+                            ui.label(RichText::new(summary).size(12.0).color(MUTED));
                         });
                     });
                     ui.add_space(10.0);
 
+                    if is_power {
+                        // «Электропитание» — отдельная панель схем, а не карточки твиков.
+                        self.power_panel(ui);
+                    } else {
                     // В подробных категориях («Базовое», «Кастомизация») — карточки
                     // в едином стиле (без блоков «РЕКОМЕНДАЦИЯ»), в остальных — компактные.
                     // У каждой категории своя позиция прокрутки: при переключении
@@ -3545,12 +3896,20 @@ impl App {
                                 }
                             }
                         });
+                    }
                 },
             );
         });
 
         if let Some(cat) = new_cat {
             self.tweak_cat = cat;
+            if cat == Some(POWER_CAT)
+                && self.power.schemes.is_empty()
+                && !self.power.loading
+                && self.power.load_error.is_none()
+            {
+                self.spawn_power_schemes();
+            }
         }
         if let Some(title) = collapse_toggle {
             if !self.basic_expanded.remove(title) {
