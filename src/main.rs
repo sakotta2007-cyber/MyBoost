@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cleanup;
+mod games;
 mod power;
 mod sys;
 mod tweaks;
@@ -49,6 +50,7 @@ const HISTORY_LEN: usize = 60;
 enum Page {
     Home,
     Tweaks,
+    Games,
     Dispatcher,
     Tools,
 }
@@ -68,9 +70,10 @@ enum ToolsTab {
     Uninstall,
 }
 
-const NAV: [(Page, &str, &str); 4] = [
+const NAV: [(Page, &str, &str); 5] = [
     (Page::Home, "Главная", regular::HOUSE),
     (Page::Tweaks, "Оптимизация", regular::SLIDERS_HORIZONTAL),
+    (Page::Games, "Игры", regular::GAME_CONTROLLER),
     (Page::Dispatcher, "Диспетчер", regular::GAUGE),
     (Page::Tools, "Инструменты", regular::WRENCH),
 ];
@@ -218,6 +221,65 @@ enum PowerActionKind {
     Import(&'static power::PowerTemplate),
 }
 
+/// Состояние раздела «Игры».
+struct GamesUi {
+    store: games::Store,
+    /// Выбранная игра; `None` — экран плиток.
+    selected_game: Option<String>,
+    /// Выбранный пресет в панели игры.
+    selected_preset: Option<String>,
+    /// Активная вкладка файла в редакторе (ключ из `editor_files`).
+    active_file_key: String,
+    /// Текущее содержимое редактора по файлам игры: (ключ, текст).
+    editor_files: Vec<(String, String)>,
+    /// Запущена ли игра (проверяется по процессам).
+    running: bool,
+    last_running_check: Instant,
+    // Окно «Сохранить как мой пресет».
+    save_dialog: bool,
+    new_preset_name: String,
+    save_error: Option<String>,
+    // Окно «Добавить игру».
+    add_dialog: bool,
+    add_name: String,
+    add_path: String,
+    add_error: Option<String>,
+    // Окно «Указать путь».
+    path_dialog: bool,
+    path_input: String,
+    path_error: Option<String>,
+    // Подтверждение удаления пользовательской игры.
+    confirm_delete: Option<String>,
+}
+
+impl GamesUi {
+    fn new() -> Self {
+        let last_running_check = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        Self {
+            store: games::load_store(),
+            selected_game: None,
+            selected_preset: None,
+            active_file_key: String::new(),
+            editor_files: Vec::new(),
+            running: false,
+            last_running_check,
+            save_dialog: false,
+            new_preset_name: String::new(),
+            save_error: None,
+            add_dialog: false,
+            add_name: String::new(),
+            add_path: String::new(),
+            add_error: None,
+            path_dialog: false,
+            path_input: String::new(),
+            path_error: None,
+            confirm_delete: None,
+        }
+    }
+}
+
 /// Состояние встроенного обновлятора (GitHub Releases).
 struct UpdateUi {
     /// Идёт запрос к GitHub.
@@ -334,6 +396,8 @@ struct App {
     update: UpdateUi,
     /// Вкладка «Электропитание» в разделе «Оптимизация».
     power: PowerUi,
+    /// Раздел «Игры» (плитки игр, пресеты и редактор cfg).
+    games: GamesUi,
 }
 
 fn app_icon() -> std::sync::Arc<egui::viewport::IconData> {
@@ -2173,6 +2237,159 @@ fn sidebar_footer(
     update_clicked
 }
 
+/// Плитка игры на экране раздела «Игры».
+fn game_tile(
+    ui: &mut Ui,
+    w: f32,
+    h: f32,
+    title: &str,
+    subtitle: &str,
+    icon: &str,
+    accent: (u8, u8, u8),
+    status: &str,
+    found: bool,
+    presets_label: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool(resp.id.with("game_tile_hover"), resp.hovered());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let accent_col = Color32::from_rgb(accent.0, accent.1, accent.2);
+    let p = ui.painter();
+    let bg = if hover > 0.5 {
+        Color32::from_rgb(31, 35, 48)
+    } else {
+        Color32::from_rgb(24, 27, 36)
+    };
+    p.rect_filled(rect, CornerRadius::same(18), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(18),
+        Stroke::new(1.0, if hover > 0.01 { accent_col } else { LINE }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 18.0, rect.top() + 18.0),
+        Vec2::splat(50.0),
+    );
+    p.rect_filled(icon_rect, CornerRadius::same(14), tint(accent_col, 46));
+    p.rect_stroke(
+        icon_rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, tint(accent_col, 150)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        icon_rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        widgets::icon_font(26.0),
+        accent_col,
+    );
+    p.text(
+        Pos2::new(rect.right() - 18.0, rect.top() + 30.0),
+        Align2::RIGHT_CENTER,
+        presets_label,
+        FontId::proportional(11.0),
+        MUTED,
+    );
+    let title_galley = p.layout_no_wrap(title.to_owned(), font_bold(21.0), TEXT);
+    let title_pos = Pos2::new(rect.left() + 18.0, rect.top() + 86.0);
+    let max_w = (rect.width() - 36.0).max(40.0);
+    if title_galley.size().x > max_w {
+        let clip = Rect::from_min_size(title_pos, Vec2::new(max_w, 28.0));
+        p.with_clip_rect(clip).galley(title_pos, title_galley, TEXT);
+    } else {
+        p.galley(title_pos, title_galley, TEXT);
+    }
+    p.text(
+        Pos2::new(rect.left() + 18.0, rect.top() + 118.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(12.0),
+        MUTED,
+    );
+    let sep_y = rect.bottom() - 52.0;
+    p.hline(
+        (rect.left() + 18.0)..=(rect.right() - 18.0),
+        sep_y,
+        Stroke::new(1.0, tint(Color32::WHITE, 16)),
+    );
+    let cy = rect.bottom() - 28.0;
+    let dot = if found { GREEN } else { YELLOW };
+    p.circle_filled(Pos2::new(rect.left() + 23.0, cy), 4.0, dot);
+    p.text(
+        Pos2::new(rect.left() + 33.0, cy),
+        Align2::LEFT_CENTER,
+        status,
+        FontId::proportional(11.5),
+        if found { GREEN } else { YELLOW },
+    );
+    p.text(
+        Pos2::new(rect.right() - 18.0, cy),
+        Align2::RIGHT_CENTER,
+        "Настроить  →",
+        font_bold(12.0),
+        if hover > 0.5 { Color32::WHITE } else { ACCENT_LIGHT },
+    );
+    resp
+}
+
+/// Плитка «Добавить игру».
+fn add_game_tile(ui: &mut Ui, w: f32, h: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool(resp.id.with("game_tile_add_hover"), resp.hovered());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(18),
+        if hover > 0.5 {
+            CARD_HOVER
+        } else {
+            Color32::from_rgb(20, 23, 30)
+        },
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(18),
+        Stroke::new(1.0, if hover > 0.01 { ACCENT } else { LINE }),
+        egui::StrokeKind::Inside,
+    );
+    let center = Pos2::new(rect.center().x, rect.center().y - 18.0);
+    p.circle_filled(center, 26.0, tint(ACCENT, 36));
+    p.circle_stroke(center, 26.0, Stroke::new(1.0, tint(ACCENT_LIGHT, 150)));
+    p.text(
+        center,
+        Align2::CENTER_CENTER,
+        regular::PLUS,
+        widgets::icon_font(22.0),
+        ACCENT_LIGHT,
+    );
+    p.text(
+        Pos2::new(rect.center().x, rect.center().y + 28.0),
+        Align2::CENTER_CENTER,
+        "Добавить игру",
+        font_bold(15.0),
+        TEXT,
+    );
+    p.text(
+        Pos2::new(rect.center().x, rect.center().y + 50.0),
+        Align2::CENTER_CENTER,
+        "Своя игра и cfg-файл",
+        FontId::proportional(11.5),
+        MUTED,
+    );
+    resp
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
@@ -2233,6 +2450,7 @@ impl App {
             ram_history: VecDeque::with_capacity(HISTORY_LEN),
             update: UpdateUi::default(),
             power: PowerUi::default(),
+            games: GamesUi::new(),
         };
         app.reload_tweaks();
         app.spawn_power_schemes();
@@ -2363,6 +2581,1398 @@ impl App {
         }
         self.last_slow = Instant::now();
         self.reload_tweaks();
+    }
+
+    // ---------- игры ----------
+
+    fn refresh_games_running(&mut self) {
+        self.games.last_running_check = Instant::now();
+        self.games.running = self
+            .games
+            .selected_game
+            .as_deref()
+            .and_then(games::builtin_game)
+            .map(|def| games::processes_running(def.processes))
+            .unwrap_or(false);
+    }
+
+    fn game_custom(&self, game_id: &str) -> Option<games::CustomGame> {
+        self.games
+            .store
+            .custom_games
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned()
+    }
+
+    fn game_title(&self, game_id: &str) -> String {
+        if let Some(def) = games::builtin_game(game_id) {
+            def.title.to_string()
+        } else {
+            self.game_custom(game_id)
+                .map(|g| g.name)
+                .unwrap_or_else(|| "Игра".to_string())
+        }
+    }
+
+    fn game_targets(&self, game_id: &str) -> Vec<games::ApplyFile> {
+        let custom = self.game_custom(game_id);
+        games::resolve_targets(game_id, custom.as_ref(), &self.games.store)
+    }
+
+    /// Открывает страницу игры: выбирает первый пресет или текущий файл конфига.
+    fn open_game(&mut self, game_id: &str) {
+        self.games.selected_game = Some(game_id.to_string());
+        self.games.save_dialog = false;
+        self.games.save_error = None;
+        self.games.path_dialog = false;
+        let presets = games::all_presets(&self.games.store, game_id);
+        if let Some(first) = presets.first() {
+            let id = first.id.clone();
+            self.select_game_preset(&id);
+        } else {
+            let targets = self.game_targets(game_id);
+            self.games.selected_preset = None;
+            self.games.editor_files = targets
+                .iter()
+                .map(|t| {
+                    let content = if t.path.is_file() {
+                        std::fs::read(&t.path)
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    (t.key.clone(), content)
+                })
+                .collect();
+            self.games.active_file_key = self
+                .games
+                .editor_files
+                .first()
+                .map(|(k, _)| k.clone())
+                .unwrap_or_default();
+        }
+        self.refresh_games_running();
+    }
+
+    fn select_game_preset(&mut self, preset_id: &str) {
+        let Some(game_id) = self.games.selected_game.clone() else {
+            return;
+        };
+        let presets = games::all_presets(&self.games.store, &game_id);
+        let Some(preset) = presets.into_iter().find(|p| p.id == preset_id) else {
+            return;
+        };
+        let targets = self.game_targets(&game_id);
+        let mut files: Vec<(String, String)> = targets
+            .iter()
+            .map(|t| {
+                let content = preset
+                    .files
+                    .iter()
+                    .find(|(k, _)| *k == t.key)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                (t.key.clone(), content)
+            })
+            .collect();
+        if files.is_empty() {
+            files = preset.files.clone();
+        }
+        self.games.editor_files = files;
+        if !self
+            .games
+            .editor_files
+            .iter()
+            .any(|(k, _)| *k == self.games.active_file_key)
+        {
+            self.games.active_file_key = self
+                .games
+                .editor_files
+                .first()
+                .map(|(k, _)| k.clone())
+                .unwrap_or_default();
+        }
+        self.games.selected_preset = Some(preset.id);
+    }
+
+    fn open_add_game_dialog(&mut self) {
+        self.games.add_dialog = true;
+        self.games.add_name.clear();
+        self.games.add_path.clear();
+        self.games.add_error = None;
+    }
+
+    fn apply_game_configs(&mut self, game_id: &str) {
+        if let Some(def) = games::builtin_game(game_id) {
+            if games::processes_running(def.processes) {
+                self.games.running = true;
+                self.set_toast("Игра запущена — закройте её перед применением настроек", true);
+                return;
+            }
+        }
+        let custom = self.game_custom(game_id);
+        let targets = games::resolve_targets(game_id, custom.as_ref(), &self.games.store);
+        if !games::targets_found(&targets) {
+            self.set_toast("Конфиг игры не найден — укажите путь", true);
+            return;
+        }
+        let buffers = self.games.editor_files.clone();
+        match games::apply_configs(game_id, &targets, &buffers) {
+            Ok(backup) => {
+                let name = backup
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let title = self.game_title(game_id);
+                self.set_toast(
+                    format!("Настройки применены: {} · бэкап {}", title, name),
+                    false,
+                );
+            }
+            Err(e) => self.set_toast(format!("Ошибка применения: {}", e), true),
+        }
+    }
+
+    fn rollback_game_configs(&mut self, game_id: &str) {
+        let custom = self.game_custom(game_id);
+        let targets = games::resolve_targets(game_id, custom.as_ref(), &self.games.store);
+        match games::rollback_last(game_id, &targets) {
+            Ok(dir) => {
+                let name = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.set_toast(format!("Конфиг восстановлен из бэкапа {}", name), false);
+            }
+            Err(e) => self.set_toast(format!("Ошибка отката: {}", e), true),
+        }
+    }
+
+    fn games_page(&mut self, ui: &mut Ui) {
+        if self.games.last_running_check.elapsed() >= Duration::from_secs(1) {
+            self.refresh_games_running();
+        }
+        let mut add_clicked = false;
+        let mut rescan_clicked = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Игры").font(font_bold(25.0)).color(TEXT));
+                ui.add_space(1.0);
+                ui.label(
+                    RichText::new("Пресеты, свои cfg и настройки графики")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let add_btn = egui::Button::new(
+                    RichText::new(format!("{}  Добавить игру", regular::PLUS))
+                        .font(font_bold(13.0))
+                        .color(Color32::WHITE),
+                )
+                .fill(ACCENT)
+                .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                .corner_radius(CornerRadius::same(9));
+                if ui.add(add_btn).clicked() {
+                    add_clicked = true;
+                }
+                if self.games.selected_game.is_some() {
+                    let back_btn = egui::Button::new(
+                        RichText::new(format!("{}  Все игры", regular::ARROW_LEFT))
+                            .size(13.0)
+                            .color(TEXT),
+                    )
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(CornerRadius::same(9));
+                    if ui.add(back_btn).clicked() {
+                        self.games.selected_game = None;
+                        self.games.selected_preset = None;
+                        self.games.editor_files.clear();
+                        self.games.active_file_key.clear();
+                    }
+                }
+                let rescan_btn = egui::Button::new(
+                    RichText::new(format!("{}  Найти конфиги", regular::ARROWS_CLOCKWISE))
+                        .size(13.0)
+                        .color(TEXT),
+                )
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(CornerRadius::same(9));
+                if ui.add(rescan_btn).clicked() {
+                    rescan_clicked = true;
+                }
+            });
+        });
+        ui.add_space(12.0);
+        if rescan_clicked {
+            self.games.last_running_check = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
+            self.set_toast("Конфиги игр проверены", false);
+        }
+        if add_clicked {
+            self.open_add_game_dialog();
+        }
+        if self.games.selected_game.is_some() {
+            self.game_detail_view(ui);
+        } else {
+            self.games_tiles_view(ui);
+        }
+    }
+
+    fn games_tiles_view(&mut self, ui: &mut Ui) {
+        let avail_w = ui.available_width();
+        let gap = 16.0;
+        let tile_w = ((avail_w - gap * 2.0) / 3.0).clamp(220.0, 340.0);
+        let tile_h = 190.0;
+        let mut open_id: Option<String> = None;
+        let mut add_clicked = false;
+        let store = &self.games.store;
+        ScrollArea::vertical()
+            .id_salt("games_tiles_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                    for def in games::BUILTIN_GAMES {
+                        let targets = games::resolve_targets(def.id, None, store);
+                        let found = games::targets_found(&targets);
+                        let presets_count = games::all_presets(store, def.id).len();
+                        let status = if found {
+                            "Конфиг найден".to_string()
+                        } else {
+                            "Конфиг не найден".to_string()
+                        };
+                        let presets_label = format!("Пресетов: {}", presets_count);
+                        if game_tile(
+                            ui,
+                            tile_w,
+                            tile_h,
+                            def.title,
+                            def.subtitle,
+                            def.icon,
+                            def.accent,
+                            &status,
+                            found,
+                            &presets_label,
+                        )
+                        .clicked()
+                        {
+                            open_id = Some(def.id.to_string());
+                        }
+                    }
+                    for g in &store.custom_games {
+                        let targets = games::resolve_targets(&g.id, Some(g), store);
+                        let found = games::targets_found(&targets);
+                        let presets_count = games::all_presets(store, &g.id).len();
+                        let status = if g.path.trim().is_empty() {
+                            "Путь не указан".to_string()
+                        } else if found {
+                            "Конфиг найден".to_string()
+                        } else {
+                            "Конфиг не найден".to_string()
+                        };
+                        let presets_label = format!("Пресетов: {}", presets_count);
+                        if game_tile(
+                            ui,
+                            tile_w,
+                            tile_h,
+                            &g.name,
+                            "Своя игра",
+                            regular::GAME_CONTROLLER,
+                            (56, 189, 248),
+                            &status,
+                            found,
+                            &presets_label,
+                        )
+                        .clicked()
+                        {
+                            open_id = Some(g.id.clone());
+                        }
+                    }
+                    if add_game_tile(ui, tile_w, tile_h).clicked() {
+                        add_clicked = true;
+                    }
+                });
+            });
+        if let Some(id) = open_id {
+            self.open_game(&id);
+        }
+        if add_clicked {
+            self.open_add_game_dialog();
+        }
+    }
+
+    fn game_detail_view(&mut self, ui: &mut Ui) {
+        let Some(game_id) = self.games.selected_game.clone() else {
+            return;
+        };
+        let def = games::builtin_game(&game_id).copied();
+        let custom = self.game_custom(&game_id);
+        let title = def
+            .map(|d| d.title.to_string())
+            .or_else(|| custom.as_ref().map(|c| c.name.clone()))
+            .unwrap_or_else(|| "Игра".to_string());
+        let subtitle = def
+            .map(|d| d.subtitle.to_string())
+            .unwrap_or_else(|| "Своя игра".to_string());
+        let icon = def.map(|d| d.icon).unwrap_or(regular::GAME_CONTROLLER);
+        let accent = def.map(|d| d.accent).unwrap_or((56, 189, 248));
+        let targets = self.game_targets(&game_id);
+        let found = games::targets_found(&targets);
+        let running = self.games.running;
+        let presets = games::all_presets(&self.games.store, &game_id);
+        let backup_cnt = games::backup_count(&game_id);
+        let latest_bk = games::latest_backup_name(&game_id);
+
+        let mut path_clicked = false;
+        let mut open_dir_clicked = false;
+        let mut delete_game_clicked = false;
+        let mut preset_select: Option<String> = None;
+        let mut preset_delete: Option<String> = None;
+        let mut save_preset_clicked = false;
+        let mut apply_clicked = false;
+        let mut rollback_clicked = false;
+        let mut import_clicked = false;
+        let mut export_clicked = false;
+        let mut tab_clicked: Option<String> = None;
+
+        // Шапка игры: иконка, название, кнопки.
+        ui.horizontal(|ui| {
+            let accent_col = Color32::from_rgb(accent.0, accent.1, accent.2);
+            let (irect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+            ui.painter()
+                .rect_filled(irect, CornerRadius::same(12), tint(accent_col, 42));
+            ui.painter().rect_stroke(
+                irect,
+                CornerRadius::same(12),
+                Stroke::new(1.0, tint(accent_col, 120)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                irect.center(),
+                Align2::CENTER_CENTER,
+                icon,
+                widgets::icon_font(21.0),
+                accent_col,
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new(&title).font(font_bold(21.0)).color(TEXT));
+                ui.label(RichText::new(&subtitle).size(11.5).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if custom.is_some() {
+                    let del = egui::Button::new(
+                        RichText::new(format!("{}  Удалить игру", regular::TRASH))
+                            .size(12.5)
+                            .color(RED),
+                    )
+                    .fill(Color32::from_rgb(38, 24, 28))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(92, 40, 48)))
+                    .corner_radius(CornerRadius::same(9));
+                    if ui.add(del).clicked() {
+                        delete_game_clicked = true;
+                    }
+                }
+                if found
+                    || targets
+                        .iter()
+                        .any(|t| t.path.parent().map(|p| p.exists()).unwrap_or(false))
+                {
+                    let open = egui::Button::new(
+                        RichText::new(format!("{}  Открыть папку", regular::FOLDER_OPEN))
+                            .size(12.5)
+                            .color(TEXT),
+                    )
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(CornerRadius::same(9));
+                    if ui.add(open).clicked() {
+                        open_dir_clicked = true;
+                    }
+                }
+                let path_btn = egui::Button::new(
+                    RichText::new(format!("{}  Указать путь", regular::FOLDER_SIMPLE_PLUS))
+                        .size(12.5)
+                        .color(TEXT),
+                )
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(CornerRadius::same(9));
+                if ui.add(path_btn).clicked() {
+                    path_clicked = true;
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // Строка пути к конфигу.
+        let path_text = targets
+            .iter()
+            .map(|t| t.path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if found {
+                    "Конфиг найден:"
+                } else {
+                    "Конфиг не найден:"
+                })
+                .size(12.0)
+                .color(if found { GREEN } else { YELLOW }),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if path_text.is_empty() {
+                        "путь не указан".to_string()
+                    } else {
+                        path_text
+                    })
+                    .size(11.5)
+                    .color(MUTED),
+                )
+                .truncate(),
+            );
+        });
+        if running {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(Color32::from_rgb(52, 40, 22))
+                .stroke(Stroke::new(1.0, YELLOW))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(regular::WARNING)
+                                .font(widgets::icon_font(14.0))
+                                .color(YELLOW),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} запущена — закройте игру перед применением настроек.",
+                                title
+                            ))
+                            .size(12.5)
+                            .color(TEXT),
+                        );
+                    });
+                });
+        } else if !found {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(Color32::from_rgb(52, 40, 22))
+                .stroke(Stroke::new(1.0, YELLOW))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(regular::INFO)
+                                .font(widgets::icon_font(14.0))
+                                .color(YELLOW),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Конфиг не найден. Нажмите «Указать путь» и выберите папку или файл конфига — при применении файлы будут созданы.",
+                            )
+                            .size(12.5)
+                            .color(TEXT),
+                        );
+                    });
+                });
+        }
+        ui.add_space(10.0);
+
+        let avail_h = ui.available_height().max(320.0);
+        let left_w = 270.0;
+        let gap = 16.0;
+        let right_w = (ui.available_width() - left_w - gap).max(320.0);
+        let gui = &mut self.games;
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+
+            // --- левая колонка: пресеты ---
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(left_w);
+                    ui.set_height(avail_h);
+                    card(ui, card_frame_pad(14.0), |ui| {
+                        ui.set_min_width(left_w - 28.0);
+                        ui.set_min_height(avail_h - 28.0);
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.label(RichText::new("Пресеты").font(font_bold(15.0)).color(TEXT));
+                            ui.label(
+                                RichText::new("Встроенные и ваши сохранённые cfg")
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                            ui.add_space(8.0);
+                            ScrollArea::vertical()
+                                .id_salt("game_presets_scroll")
+                                .max_height((avail_h - 140.0).max(120.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if presets.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "Пока нет пресетов — отредактируйте cfg и сохраните как свой.",
+                                            )
+                                            .size(11.5)
+                                            .color(MUTED),
+                                        );
+                                    }
+                                    for p in &presets {
+                                        let selected = gui.selected_preset.as_deref()
+                                            == Some(p.id.as_str());
+                                        let row_icon = if selected {
+                                            regular::CHECK_CIRCLE
+                                        } else {
+                                            regular::FILE_CODE
+                                        };
+                                        let btn = egui::Button::new(
+                                            RichText::new(format!("{}  {}", row_icon, p.name))
+                                                .size(12.5)
+                                                .color(if selected {
+                                                    Color32::WHITE
+                                                } else {
+                                                    TEXT
+                                                }),
+                                        )
+                                        .fill(if selected {
+                                            ACCENT
+                                        } else {
+                                            Color32::from_rgb(28, 32, 44)
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if selected { ACCENT_LIGHT } else { LINE },
+                                        ))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if p.builtin {
+                                            if ui
+                                                .add_sized([ui.available_width(), 36.0], btn)
+                                                .clicked()
+                                            {
+                                                preset_select = Some(p.id.clone());
+                                            }
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                let w = (ui.available_width() - 32.0).max(80.0);
+                                                if ui.add_sized([w, 36.0], btn).clicked() {
+                                                    preset_select = Some(p.id.clone());
+                                                }
+                                                let del = egui::Button::new(
+                                                    RichText::new(regular::X)
+                                                        .font(widgets::icon_font(12.0))
+                                                        .color(MUTED),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(8));
+                                                if ui
+                                                    .add(del)
+                                                    .on_hover_text("Удалить пресет")
+                                                    .clicked()
+                                                {
+                                                    preset_delete = Some(p.id.clone());
+                                                }
+                                            });
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                                let save_btn = egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  Сохранить как мой пресет",
+                                        regular::PLUS
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT),
+                                )
+                                .fill(Color32::from_rgb(28, 32, 44))
+                                .stroke(Stroke::new(1.0, LINE))
+                                .corner_radius(CornerRadius::same(9));
+                                if ui
+                                    .add_sized([ui.available_width(), 34.0], save_btn)
+                                    .clicked()
+                                {
+                                    save_preset_clicked = true;
+                                }
+                                if let Some(bk) = &latest_bk {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Бэкапов: {} · последний {}",
+                                            backup_cnt, bk
+                                        ))
+                                        .size(10.5)
+                                        .color(MUTED),
+                                    );
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+
+            // --- правая колонка: редактор и применение ---
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(right_w);
+                    ui.set_height(avail_h);
+                    card(ui, card_frame_pad(16.0), |ui| {
+                        ui.set_min_width(right_w - 32.0);
+                        ui.set_min_height(avail_h - 32.0);
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            let keys: Vec<String> =
+                                gui.editor_files.iter().map(|(k, _)| k.clone()).collect();
+                            if keys.len() > 1 {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for key in &keys {
+                                        let active = *key == gui.active_file_key;
+                                        let label = def
+                                            .and_then(|d| {
+                                                d.files
+                                                    .iter()
+                                                    .find(|f| f.key == key.as_str())
+                                                    .map(|f| f.title)
+                                            })
+                                            .unwrap_or("Файл конфига");
+                                        let btn = egui::Button::new(
+                                            RichText::new(label)
+                                                .size(12.5)
+                                                .color(if active { Color32::WHITE } else { MUTED }),
+                                        )
+                                        .fill(if active {
+                                            ACCENT_SOFT
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(Stroke::new(1.0, if active { ACCENT } else { LINE }))
+                                        .corner_radius(CornerRadius::same(8));
+                                        if ui.add(btn).clicked() && !active {
+                                            tab_clicked = Some(key.clone());
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                            let active_key = gui.active_file_key.clone();
+                            let desc = def
+                                .and_then(|d| {
+                                    d.files
+                                        .iter()
+                                        .find(|f| f.key == active_key)
+                                        .map(|f| f.description)
+                                })
+                                .unwrap_or("Содержимое файла конфига игры");
+                            ui.label(RichText::new(desc).size(11.5).color(MUTED));
+                            ui.add_space(6.0);
+
+                            let editor_h = (avail_h - 200.0).max(170.0);
+                            if let Some(idx) = gui
+                                .editor_files
+                                .iter()
+                                .position(|(k, _)| *k == active_key)
+                            {
+                                let buf = &mut gui.editor_files[idx].1;
+                                ScrollArea::vertical()
+                                    .id_salt((
+                                        "game_editor_scroll",
+                                        active_key.clone(),
+                                        game_id.clone(),
+                                    ))
+                                    .max_height(editor_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(buf)
+                                                .font(FontId::monospace(12.5))
+                                                .code_editor()
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(14),
+                                        );
+                                    });
+                            } else {
+                                ui.label(
+                                    RichText::new("Нет файла для редактирования")
+                                        .size(12.5)
+                                        .color(MUTED),
+                                );
+                            }
+                            ui.add_space(10.0);
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let import_btn = egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  Импорт .cfg",
+                                        regular::FOLDER_OPEN
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT),
+                                )
+                                .fill(Color32::from_rgb(28, 32, 44))
+                                .stroke(Stroke::new(1.0, LINE))
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(import_btn).clicked() {
+                                    import_clicked = true;
+                                }
+                                let export_btn = egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  Экспорт .cfg",
+                                        regular::FLOPPY_DISK
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT),
+                                )
+                                .fill(Color32::from_rgb(28, 32, 44))
+                                .stroke(Stroke::new(1.0, LINE))
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(export_btn).clicked() {
+                                    export_clicked = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let can_apply = found && !running;
+                                    let apply_btn = egui::Button::new(
+                                        RichText::new(format!(
+                                            "{}  Применить в игру",
+                                            regular::LIGHTNING
+                                        ))
+                                        .font(font_bold(13.0))
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT)
+                                    .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                                    .corner_radius(CornerRadius::same(9));
+                                    if ui
+                                        .add_enabled_ui(can_apply, |ui| {
+                                            ui.add_sized([190.0, 36.0], apply_btn)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        apply_clicked = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let backup_text = match &latest_bk {
+                                    Some(bk) => format!(
+                                        "Перед применением создаётся бэкап · всего: {} · последний: {}",
+                                        backup_cnt, bk
+                                    ),
+                                    None => "Бэкапов пока нет — он создастся перед первым применением".to_string(),
+                                };
+                                ui.label(RichText::new(backup_text).size(11.0).color(MUTED));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let rb = egui::Button::new(
+                                        RichText::new(format!(
+                                            "{}  Откатить последний бэкап",
+                                            regular::ARROW_COUNTER_CLOCKWISE
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT),
+                                    )
+                                    .fill(Color32::from_rgb(28, 32, 44))
+                                    .stroke(Stroke::new(1.0, LINE))
+                                    .corner_radius(CornerRadius::same(8));
+                                    if ui
+                                        .add_enabled_ui(backup_cnt > 0, |ui| ui.add(rb))
+                                        .inner
+                                        .clicked()
+                                    {
+                                        rollback_clicked = true;
+                                    }
+                                });
+                            });
+                        });
+                    });
+                },
+            );
+        });
+
+        // --- обработка действий после отрисовки ---
+        if let Some(key) = tab_clicked {
+            self.games.active_file_key = key;
+        }
+        if let Some(id) = preset_select {
+            self.select_game_preset(&id);
+        }
+        if let Some(id) = preset_delete {
+            if games::delete_user_preset(&mut self.games.store, &game_id, &id) {
+                let _ = games::save_store(&self.games.store);
+                if self.games.selected_preset.as_deref() == Some(id.as_str()) {
+                    let first = games::all_presets(&self.games.store, &game_id)
+                        .first()
+                        .map(|p| p.id.clone());
+                    if let Some(first_id) = first {
+                        self.select_game_preset(&first_id);
+                    } else {
+                        self.games.selected_preset = None;
+                        let targets = self.game_targets(&game_id);
+                        self.games.editor_files = targets
+                            .iter()
+                            .map(|t| {
+                                let content = if t.path.is_file() {
+                                    std::fs::read(&t.path)
+                                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                (t.key.clone(), content)
+                            })
+                            .collect();
+                    }
+                }
+                self.set_toast("Пресет удалён", false);
+            }
+        }
+        if save_preset_clicked {
+            let n = self
+                .games
+                .store
+                .presets
+                .get(&game_id)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            self.games.new_preset_name = format!("Мой пресет {}", n + 1);
+            self.games.save_error = None;
+            self.games.save_dialog = true;
+        }
+        if import_clicked {
+            if let Some(path) = games::pick_open_file(
+                "Импорт cfg",
+                "Файлы конфигов (*.cfg; *.ini; *.txt)",
+                "*.cfg;*.ini;*.txt",
+            ) {
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        let key = self.games.active_file_key.clone();
+                        if let Some(idx) = self
+                            .games
+                            .editor_files
+                            .iter()
+                            .position(|(k, _)| *k == key)
+                        {
+                            self.games.editor_files[idx].1 = text;
+                            self.set_toast(format!("Импортировано: {}", path.display()), false);
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Не удалось прочитать файл: {}", e), true),
+                }
+            }
+        }
+        if export_clicked {
+            let key = self.games.active_file_key.clone();
+            if let Some((_, content)) = self
+                .games
+                .editor_files
+                .iter()
+                .find(|(k, _)| *k == key)
+                .cloned()
+            {
+                let default_name = targets
+                    .iter()
+                    .find(|t| t.key == key)
+                    .and_then(|t| t.path.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| {
+                        if key == games::CUSTOM_FILE_KEY {
+                            "config.cfg".to_string()
+                        } else {
+                            key.clone()
+                        }
+                    });
+                if let Some(path) = games::pick_save_file(
+                    "Экспорт cfg",
+                    "Файлы конфигов (*.cfg; *.ini; *.txt)",
+                    "*.cfg;*.ini;*.txt",
+                    &default_name,
+                ) {
+                    match std::fs::write(&path, content) {
+                        Ok(()) => self.set_toast(format!("Сохранено: {}", path.display()), false),
+                        Err(e) => self
+                            .set_toast(format!("Не удалось сохранить файл: {}", e), true),
+                    }
+                }
+            }
+        }
+        if apply_clicked {
+            self.apply_game_configs(&game_id);
+        }
+        if rollback_clicked {
+            self.rollback_game_configs(&game_id);
+        }
+        if open_dir_clicked {
+            if let Some(t) = targets.first() {
+                games::open_in_explorer(&t.path);
+            }
+        }
+        if path_clicked {
+            let current = if def.is_some() {
+                games::resolve_fortnite_dir(&self.games.store)
+                    .display()
+                    .to_string()
+            } else {
+                custom.as_ref().map(|c| c.path.clone()).unwrap_or_default()
+            };
+            self.games.path_input = current;
+            self.games.path_error = None;
+            self.games.path_dialog = true;
+        }
+        if delete_game_clicked {
+            if let Some(c) = &custom {
+                self.games.confirm_delete = Some(c.id.clone());
+            }
+        }
+    }
+
+    fn games_add_window(&mut self, ctx: &egui::Context) {
+        if !self.games.add_dialog {
+            return;
+        }
+        let mut close = false;
+        let mut submit = false;
+        let mut browse = false;
+        {
+            let st = &mut self.games;
+            egui::Window::new("Добавить игру")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Название игры").size(12.0).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut st.add_name)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Например, Counter-Strike 2"),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Файл конфига игры (.cfg / .ini / .txt)")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 102.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.add_path)
+                                .desired_width(w)
+                                .hint_text("C:\\...\\autoexec.cfg"),
+                        );
+                        let browse_btn = egui::Button::new(
+                            RichText::new(format!("{}  Обзор…", regular::FOLDER_OPEN))
+                                .size(12.0)
+                                .color(TEXT),
+                        )
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(browse_btn).clicked() {
+                            browse = true;
+                        }
+                    });
+                    if let Some(err) = &st.add_error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).size(12.0).color(RED));
+                    }
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "MyBoost запоминает путь к конфигу и перед каждым применением делает резервную копию. При добавлении игры её файлы не изменяются.",
+                            )
+                            .size(11.5)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                        let add_btn = egui::Button::new(
+                            RichText::new("Добавить")
+                                .font(font_bold(13.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(add_btn).clicked() {
+                            submit = true;
+                        }
+                    });
+                });
+        }
+        if browse {
+            if let Some(p) = games::pick_open_file(
+                "Выберите файл конфига игры",
+                "Файлы конфигов (*.cfg; *.ini; *.txt)",
+                "*.cfg;*.ini;*.txt",
+            ) {
+                self.games.add_path = p.display().to_string();
+            }
+        }
+        if close {
+            self.games.add_dialog = false;
+        }
+        if submit {
+            let name = self.games.add_name.clone();
+            let path = self.games.add_path.clone();
+            match games::add_custom_game(&mut self.games.store, &name, &path) {
+                Ok(game) => match games::save_store(&self.games.store) {
+                    Ok(()) => {
+                        self.games.add_dialog = false;
+                        self.games.add_error = None;
+                        self.set_toast(format!("Игра добавлена: {}", game.name), false);
+                        self.open_game(&game.id);
+                    }
+                    Err(e) => self.games.add_error = Some(e),
+                },
+                Err(e) => self.games.add_error = Some(e),
+            }
+        }
+    }
+
+    fn games_save_preset_window(&mut self, ctx: &egui::Context) {
+        if !self.games.save_dialog {
+            return;
+        }
+        let Some(game_id) = self.games.selected_game.clone() else {
+            self.games.save_dialog = false;
+            return;
+        };
+        let mut close = false;
+        let mut submit = false;
+        {
+            let st = &mut self.games;
+            egui::Window::new("Сохранить как мой пресет")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Название пресета").size(12.0).color(MUTED));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut st.new_preset_name)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                    if let Some(err) = &st.save_error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).size(12.0).color(RED));
+                    }
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Текущее содержимое редактора (все вкладки файлов) сохранится в новый пресет. Встроенные пресеты не изменяются.",
+                            )
+                            .size(11.5)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                        let save_btn = egui::Button::new(
+                            RichText::new("Сохранить")
+                                .font(font_bold(13.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(save_btn).clicked() {
+                            submit = true;
+                        }
+                    });
+                });
+        }
+        if close {
+            self.games.save_dialog = false;
+            self.games.save_error = None;
+        }
+        if submit {
+            let name = self.games.new_preset_name.clone();
+            let files = self.games.editor_files.clone();
+            match games::add_user_preset(&mut self.games.store, &game_id, &name, &files) {
+                Ok(preset) => match games::save_store(&self.games.store) {
+                    Ok(()) => {
+                        self.games.save_dialog = false;
+                        self.games.save_error = None;
+                        self.games.selected_preset = Some(preset.id);
+                        self.set_toast(format!("Пресет сохранён: {}", preset.name), false);
+                    }
+                    Err(e) => self.games.save_error = Some(e),
+                },
+                Err(e) => self.games.save_error = Some(e),
+            }
+        }
+    }
+
+    fn games_path_window(&mut self, ctx: &egui::Context) {
+        if !self.games.path_dialog {
+            return;
+        }
+        let Some(game_id) = self.games.selected_game.clone() else {
+            self.games.path_dialog = false;
+            return;
+        };
+        let is_builtin = games::builtin_game(&game_id).is_some();
+        let title = self.game_title(&game_id);
+        let default_dir = games::default_fortnite_dir().display().to_string();
+        let mut close = false;
+        let mut save = false;
+        let mut browse = false;
+        let mut reset = false;
+        {
+            let st = &mut self.games;
+            egui::Window::new(format!("Путь к конфигу — {}", title))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(if is_builtin {
+                            "Папка с конфигами игры (Engine.ini и GameUserSettings.ini)"
+                        } else {
+                            "Файл конфига игры"
+                        })
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        let w = if is_builtin {
+                            ui.available_width()
+                        } else {
+                            (ui.available_width() - 102.0).max(120.0)
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.path_input)
+                                .desired_width(w)
+                                .hint_text("C:\\..."),
+                        );
+                        if !is_builtin {
+                            let browse_btn = egui::Button::new(
+                                RichText::new(format!("{}  Обзор…", regular::FOLDER_OPEN))
+                                    .size(12.0)
+                                    .color(TEXT),
+                            )
+                            .fill(CARD)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .corner_radius(CornerRadius::same(8));
+                            if ui.add(browse_btn).clicked() {
+                                browse = true;
+                            }
+                        }
+                    });
+                    if is_builtin {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("По умолчанию: {}", default_dir))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Сбросить на автоопределение").clicked() {
+                                reset = true;
+                            }
+                        });
+                    }
+                    if let Some(err) = &st.path_error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).size(12.0).color(RED));
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                        let save_btn = egui::Button::new(
+                            RichText::new("Сохранить")
+                                .font(font_bold(13.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(save_btn).clicked() {
+                            save = true;
+                        }
+                    });
+                });
+        }
+        if browse {
+            if let Some(p) = games::pick_open_file(
+                "Выберите файл конфига игры",
+                "Файлы конфигов (*.cfg; *.ini; *.txt)",
+                "*.cfg;*.ini;*.txt",
+            ) {
+                self.games.path_input = p.display().to_string();
+            }
+        }
+        if reset {
+            self.games.store.overrides.remove(&game_id);
+            let _ = games::save_store(&self.games.store);
+            self.games.path_dialog = false;
+            self.set_toast("Путь сброшен на автоопределение", false);
+        }
+        if close {
+            self.games.path_dialog = false;
+            self.games.path_error = None;
+        }
+        if save && !reset {
+            let val = self.games.path_input.trim().to_string();
+            let mut error: Option<String> = None;
+            if is_builtin {
+                if val.is_empty() {
+                    self.games.store.overrides.remove(&game_id);
+                } else {
+                    let p = PathBuf::from(&val);
+                    let dir = if p.is_file() || p.extension().is_some() {
+                        p.parent().map(|x| x.to_path_buf()).unwrap_or(p)
+                    } else {
+                        p
+                    };
+                    if !dir.exists() {
+                        error = Some("Папка с конфигами не найдена".to_string());
+                    } else {
+                        self.games
+                            .store
+                            .overrides
+                            .insert(game_id.clone(), dir.display().to_string());
+                    }
+                }
+            } else if val.is_empty() {
+                error = Some("Укажите путь к файлу конфига".to_string());
+            } else if let Some(g) = self
+                .games
+                .store
+                .custom_games
+                .iter_mut()
+                .find(|g| g.id == game_id)
+            {
+                g.path = val;
+            }
+            if let Some(e) = error {
+                self.games.path_error = Some(e);
+            } else {
+                match games::save_store(&self.games.store) {
+                    Ok(()) => {
+                        self.games.path_dialog = false;
+                        self.games.path_error = None;
+                        self.set_toast("Путь сохранён", false);
+                    }
+                    Err(e) => self.games.path_error = Some(e),
+                }
+            }
+        }
+    }
+
+    fn games_delete_window(&mut self, ctx: &egui::Context) {
+        let Some(game_id) = self.games.confirm_delete.clone() else {
+            return;
+        };
+        let name = self.game_title(&game_id);
+        let mut close = false;
+        let mut confirm = false;
+        egui::Window::new("Удалить игру из MyBoost?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Удалить «{}» из MyBoost?", name))
+                        .size(14.0)
+                        .color(TEXT),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Запись об игре и её пресеты будут удалены из MyBoost. Файлы игры и конфиг на диске останутся без изменений.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui.button("Отмена").clicked() {
+                        close = true;
+                    }
+                    let del = egui::Button::new(
+                        RichText::new("Удалить")
+                            .font(font_bold(13.0))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(170, 52, 64))
+                    .corner_radius(CornerRadius::same(8));
+                    if ui.add(del).clicked() {
+                        confirm = true;
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.games.confirm_delete = None;
+        }
+        if confirm {
+            games::delete_custom_game(&mut self.games.store, &game_id);
+            let _ = games::save_store(&self.games.store);
+            if self.games.selected_game.as_deref() == Some(game_id.as_str()) {
+                self.games.selected_game = None;
+                self.games.selected_preset = None;
+                self.games.editor_files.clear();
+                self.games.active_file_key.clear();
+            }
+            self.set_toast(format!("Игра удалена из MyBoost: {}", name), false);
+        }
     }
 
     // ---------- обновления (GitHub Releases) ----------
@@ -3035,6 +4645,11 @@ impl App {
         self.page = page;
         if page == Page::Tweaks {
             self.reload_tweaks();
+        }
+        if page == Page::Games {
+            self.games.last_running_check = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
         }
         if page == Page::Dispatcher && !self.svc_busy {
             self.svc_busy = true;
@@ -5724,6 +7339,9 @@ impl eframe::App for App {
                         );
                         self.tweaks_page(ui);
                     }
+                    Page::Games => {
+                        self.games_page(ui);
+                    }
                     Page::Dispatcher => {
                         self.header(ui, "Диспетчер", "Процессы и службы Windows в одной вкладке");
                         self.dispatcher_page(ui);
@@ -5748,6 +7366,10 @@ impl eframe::App for App {
         self.uninstall_report_window(&ctx);
         self.apply_window(&ctx);
         self.update_window(&ctx);
+        self.games_add_window(&ctx);
+        self.games_save_preset_window(&ctx);
+        self.games_path_window(&ctx);
+        self.games_delete_window(&ctx);
         self.toast_overlay(&ctx);
         widgets::window_resize_handles(&ctx);
     }
