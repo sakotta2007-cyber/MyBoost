@@ -2486,7 +2486,7 @@ impl App {
                 PowerActionKind::Delete(guid, name) => {
                     power::delete_scheme(guid).map(|()| format!("Схема удалена: {}", name))
                 }
-                PowerActionKind::Import(tpl) => power::import_scheme(tpl.guid)
+                PowerActionKind::Import(tpl) => power::import_scheme(tpl)
                     .map(|()| format!("Схема импортирована: {}", tpl.title)),
             };
             let _ = tx.send(Msg::PowerAction(res));
