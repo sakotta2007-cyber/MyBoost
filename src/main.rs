@@ -102,6 +102,7 @@ const TWEAK_CATS: &[(&str, &str)] = &[
     ("Кастомизация", regular::PAINT_BRUSH),
     ("Приватность", regular::USER),
     ("Безопасность", regular::SHIELD_CHECK),
+    ("Разное", regular::DOTS_THREE),
     ("Задачи", regular::CHECK_SQUARE_OFFSET),
     (POWER_CAT, regular::BATTERY_CHARGING_VERTICAL),
 ];
@@ -1048,6 +1049,14 @@ const SECURITY_GROUPS: &[(&str, &str)] = &[
     ("Микрокод и CPU-митигации", "Spectre v2"),
     ("Сеть, фильтры и DRM", "HDCP"),
     ("Защитник Windows", "Отключение дефендера Windows"),
+];
+
+/// Заголовки групп внутри категории «Разное».
+const MISC_GROUPS: &[(&str, &str)] = &[
+    ("Сеть и мультимедиа", "NetworkThrottlingIndex"),
+    ("Процессор и память", "TSX"),
+    ("Питание и устройства ввода", "Power Throttling"),
+    ("Безопасность загрузки", "Windows Platform Binary Table"),
 ];
 
 /// Заголовки групп внутри категории «Задачи».
@@ -5248,6 +5257,7 @@ impl App {
                 | Some("Кастомизация")
                 | Some("Приватность")
                 | Some("Безопасность")
+                | Some("Разное")
                 | Some("Задачи")
         );
         let job_active = self.apply_job.is_some();
@@ -5447,6 +5457,7 @@ impl App {
                                         Some("Кастомизация") => CUSTOM_GROUPS,
                                         Some("Приватность") => PRIVACY_GROUPS,
                                         Some("Безопасность") => SECURITY_GROUPS,
+                                        Some("Разное") => MISC_GROUPS,
                                         Some("Задачи") => TASK_GROUPS,
                                         _ => &[],
                                     };

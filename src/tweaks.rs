@@ -198,6 +198,43 @@ const WIN32_PRIORITY_OPTIONS: &[ChoiceOption] = &[
     },
 ];
 
+/// NetworkThrottlingIndex: штатные 10 пакетов/с или полное отключение лимита.
+const NETWORK_THROTTLING_OPTIONS: &[ChoiceOption] = &[
+    ChoiceOption {
+        value: 10,
+        label: "По умолчанию (10)",
+    },
+    ChoiceOption {
+        value: 0xFFFF_FFFF,
+        label: "Наилучшее (0xFFFFFFFF)",
+    },
+];
+
+/// SystemResponsiveness: штатные 20% или 10% для соревновательных игр.
+const SYSTEM_RESPONSIVENESS_OPTIONS: &[ChoiceOption] = &[
+    ChoiceOption {
+        value: 20,
+        label: "По умолчанию (20%)",
+    },
+    ChoiceOption {
+        value: 10,
+        label: "Наилучшее (10%)",
+    },
+];
+
+/// Очереди ввода MouseDataQueueSize / KeyboardDataQueueSize: удалить параметр
+/// (драйвер использует 100 событий) или явно записать 0x64 (100).
+const DATA_QUEUE_OPTIONS: &[ChoiceOption] = &[
+    ChoiceOption {
+        value: 0,
+        label: "По умолчанию (не задано)",
+    },
+    ChoiceOption {
+        value: 100,
+        label: "Наилучшее (0x64)",
+    },
+];
+
 /// Категория «Базовое» — 18 твиков (13 из первого референса + 5 новых):
 //   1. Акселерация мыши
 //   2. Автообновление драйверов при запуске системы
@@ -1404,6 +1441,143 @@ pub static TWEAKS: &[Tweak] = &[
         needs_reboot: true,
         read: read_defender_disabled,
         apply: apply_defender_disabled,
+    },
+    // ---------- Категория «Разное» ----------
+    Tweak {
+        title: "NetworkThrottlingIndex",
+        desc: "Ограничитель сетевой пропускной способности для потокового аудио/видео; в играх не участвует.",
+        detail: "Параметр NetworkThrottlingIndex задаёт, сколько пакетов в секунду может обрабатывать потоковое мультимедиа в фоне (MMCSS). По умолчанию Windows ограничивает поток до 10 пакетов; значение 0xFFFFFFFF полностью снимает ограничение. В играх параметр не используется, а для стриминга и потокового видео на медленной сети отключение лимита может уменьшить заикания. Изменение применяется после перезагрузки Windows.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Choice {
+            options: NETWORK_THROTTLING_OPTIONS,
+            default: 10,
+            read: read_network_throttling,
+            apply: apply_network_throttling,
+            display: ChoiceDisplay::Label,
+        },
+        icon: regular::WIFI_HIGH,
+        needs_reboot: false,
+        read: read_network_throttling_flag,
+        apply: apply_network_throttling_flag,
+    },
+    Tweak {
+        title: "SystemResponsiveness",
+        desc: "Определяет, какую долю процессора Windows резервирует фоновым задачам мультимедиа.",
+        detail: "SystemResponsiveness определяет долю процессорного времени (в процентах), которую Windows резервирует для фоновых задач мультимедиа. По умолчанию зарезервировано 20%; значение 10% отдаёт больше времени игре и часто используется в соревновательных настройках, значение 20% — штатное (например, для медиасервера). Параметр влияет на планировщик MMCSS и применяется после перезагрузки.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Choice {
+            options: SYSTEM_RESPONSIVENESS_OPTIONS,
+            default: 20,
+            read: read_system_responsiveness,
+            apply: apply_system_responsiveness,
+            display: ChoiceDisplay::Label,
+        },
+        icon: regular::GAUGE,
+        needs_reboot: false,
+        read: read_system_responsiveness_flag,
+        apply: apply_system_responsiveness_flag,
+    },
+    Tweak {
+        title: "TSX",
+        desc: "Включает или отключает аппаратную технологию Intel TSX; для игр почти не влияет.",
+        detail: "Intel TSX (Transactional Synchronization Extensions) — аппаратная технология транзакционной памяти в процессорах Intel. Параметр DisableTsx = 1 запрещает её использование, пустое значение (по умолчанию) оставляет TSX включённой. На игры технология почти не влияет; отключение уменьшает поверхность атак и помогает избежать редких крашей в старых играх (например, Skylake), но может замедлить специализированные вычислительные библиотеки. Изменение вступает в силу после перезагрузки.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::CPU,
+        needs_reboot: false,
+        read: read_tsx,
+        apply: apply_tsx,
+    },
+    Tweak {
+        title: "LargeSystemCache",
+        desc: "Увеличивает системный кэш файлов — актуально для файловых серверов, не для игровых ПК.",
+        detail: "Параметр LargeSystemCache = 1 увеличивает системный кэш файлов и заставляет Windows активнее держать файловые данные в оперативной памяти. Это полезно файловым серверам и системам с медленными HDD, но на игровых ПК не ускоряет игры и лишь расходует память. По умолчанию параметр отсутствует (0); удаление значения возвращает стандартное поведение. Требуется перезагрузка.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::DATABASE,
+        needs_reboot: false,
+        read: read_large_system_cache,
+        apply: apply_large_system_cache,
+    },
+    Tweak {
+        title: "Power Throttling",
+        desc: "Оставляет включённым Windows Power Throttling, чтобы Windows могла сдерживать фоновые процессы через QoS и энергополитику.",
+        detail: "Power Throttling позволяет Windows ограничивать фоновые процессы через QoS и энергополитику, чтобы активная игра получала больше ресурсов. По умолчанию функция включена (параметр PowerThrottlingOff отсутствует или равен 0); значение 1 полностью отключает Power Throttling. Оставляйте функцию включённой: современные версии Windows распознают игру и корректно приоритизируют её. Отключайте только для диагностики. Параметр не трогает PROCHOT, лимиты PTT/TDC/EDC, EPP, core parking и защиту от перегрева. Может потребоваться перезагрузка.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::LIGHTNING,
+        needs_reboot: false,
+        read: read_power_throttling,
+        apply: apply_power_throttling,
+    },
+    Tweak {
+        title: "MouseDataQueueSize",
+        desc: "Определяет, сколько событий мыши хранится в буфере драйвера (по умолчанию 100).",
+        detail: "MouseDataQueueSize задаёт размер буфера событий мыши в драйвере mouclass (в событиях). По умолчанию параметр отсутствует, и драйвер использует 100 событий (0x64). Наилучшее значение — 0x64 (100): занижать буфер нельзя, а повышать имеет смысл только при реальных ошибках переполнения в системном журнале; больший буфер помогает при нестабильном USB-питании. Изменение применяется после перезагрузки.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Choice {
+            options: DATA_QUEUE_OPTIONS,
+            default: 0,
+            read: read_mouse_queue_size,
+            apply: apply_mouse_queue_size,
+            display: ChoiceDisplay::Label,
+        },
+        icon: regular::MOUSE,
+        needs_reboot: false,
+        read: read_mouse_queue_flag,
+        apply: apply_mouse_queue_flag,
+    },
+    Tweak {
+        title: "KeyboardDataQueueSize",
+        desc: "Размер очереди событий клавиатуры; дефолт 100, трогать нет необходимости.",
+        detail: "KeyboardDataQueueSize задаёт размер очереди событий клавиатуры в драйвере kbdclass. По умолчанию используется 100 событий (0x64); трогать параметр обычно не нужно. Увеличение иногда помогает старым PS/2-клавиатурам при спам-скриптах и предупреждениях «Keyboard ring buffer overflow» в журнале. Вариант «По умолчанию» удаляет значение, «Наилучшее» записывает 0x64 (100).",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Choice {
+            options: DATA_QUEUE_OPTIONS,
+            default: 0,
+            read: read_keyboard_queue_size,
+            apply: apply_keyboard_queue_size,
+            display: ChoiceDisplay::Label,
+        },
+        icon: regular::KEYBOARD,
+        needs_reboot: false,
+        read: read_keyboard_queue_flag,
+        apply: apply_keyboard_queue_flag,
+    },
+    Tweak {
+        title: "Windows Platform Binary Table",
+        desc: "Запрещает Windows запускать исполняемый файл, опубликованный прошивкой через WPBT.",
+        detail: "WPBT (Windows Platform Binary Table) позволяет прошивке материнской платы запускать исполняемый файл в Windows при загрузке. Параметр DisableWpbtExecution = 1 запрещает запуск такого файла; удаление значения (по умолчанию) оставляет WPBT включённым. Оставляйте значение по умолчанию, если используете OEM-утилиты; отключайте только после подтверждения, что прошивка запускает ненужное ПО. Настройка в UEFI предпочтительнее, если она доступна. Уже установленные программы и драйверы не удаляются.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::WINDOWS_LOGO,
+        needs_reboot: false,
+        read: read_wpbt,
+        apply: apply_wpbt,
     },
     // ---------- Категория «Задачи»: задания планировщика Windows ----------
     Tweak {
@@ -4097,6 +4271,162 @@ task_bundle!(
 task_bundle!(read_tasks_policy, apply_tasks_policy, TASKS_POLICY);
 task_bundle!(read_tasks_hdd, apply_tasks_hdd, TASKS_HDD);
 
+// ============================================================
+//  Разное: сеть, мультимедиа, память, ввод, WPBT
+// ============================================================
+
+const MEDIA_SYSTEM_PROFILE: &str =
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile";
+const TSX_KERNEL_KEY: &str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel";
+const POWER_THROTTLING_KEY: &str = "SYSTEM\\CurrentControlSet\\Control\\Power\\PowerThrottling";
+const MOUCLASS_PARAMS: &str = "SYSTEM\\CurrentControlSet\\Services\\mouclass\\Parameters";
+const KBDCLASS_PARAMS: &str = "SYSTEM\\CurrentControlSet\\Services\\kbdclass\\Parameters";
+const SESSION_MANAGER_KEY: &str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager";
+
+// --- NetworkThrottlingIndex ---
+
+pub fn read_network_throttling() -> u32 {
+    sys::reg_get_u32(Hive::Hklm, MEDIA_SYSTEM_PROFILE, "NetworkThrottlingIndex").unwrap_or(10)
+}
+
+pub fn apply_network_throttling(v: u32) -> Result<(), String> {
+    sys::reg_set_u32(
+        Hive::Hklm,
+        MEDIA_SYSTEM_PROFILE,
+        "NetworkThrottlingIndex",
+        v,
+    )
+}
+
+fn read_network_throttling_flag() -> Option<bool> {
+    Some(read_network_throttling() == 0xFFFF_FFFF)
+}
+
+fn apply_network_throttling_flag(on: bool) -> Result<(), String> {
+    apply_network_throttling(if on { 0xFFFF_FFFF } else { 10 })
+}
+
+// --- SystemResponsiveness ---
+
+pub fn read_system_responsiveness() -> u32 {
+    sys::reg_get_u32(Hive::Hklm, MEDIA_SYSTEM_PROFILE, "SystemResponsiveness").unwrap_or(20)
+}
+
+pub fn apply_system_responsiveness(v: u32) -> Result<(), String> {
+    sys::reg_set_u32(
+        Hive::Hklm,
+        MEDIA_SYSTEM_PROFILE,
+        "SystemResponsiveness",
+        v,
+    )
+}
+
+fn read_system_responsiveness_flag() -> Option<bool> {
+    Some(read_system_responsiveness() == 10)
+}
+
+fn apply_system_responsiveness_flag(on: bool) -> Result<(), String> {
+    apply_system_responsiveness(if on { 10 } else { 20 })
+}
+
+// --- TSX (DisableTsx) ---
+
+fn read_tsx() -> Option<bool> {
+    Some(sys::reg_get_u32(Hive::Hklm, TSX_KERNEL_KEY, "DisableTsx") == Some(1))
+}
+
+fn apply_tsx(on: bool) -> Result<(), String> {
+    if on {
+        sys::reg_set_u32(Hive::Hklm, TSX_KERNEL_KEY, "DisableTsx", 1)
+    } else {
+        sys::reg_delete_val(Hive::Hklm, TSX_KERNEL_KEY, "DisableTsx")
+    }
+}
+
+// --- LargeSystemCache ---
+
+fn read_large_system_cache() -> Option<bool> {
+    Some(sys::reg_get_u32(Hive::Hklm, MEMORY_MANAGEMENT, "LargeSystemCache") == Some(1))
+}
+
+fn apply_large_system_cache(on: bool) -> Result<(), String> {
+    if on {
+        sys::reg_set_u32(Hive::Hklm, MEMORY_MANAGEMENT, "LargeSystemCache", 1)
+    } else {
+        sys::reg_delete_val(Hive::Hklm, MEMORY_MANAGEMENT, "LargeSystemCache")
+    }
+}
+
+// --- Power Throttling ---
+
+fn read_power_throttling() -> Option<bool> {
+    Some(sys::reg_get_u32(Hive::Hklm, POWER_THROTTLING_KEY, "PowerThrottlingOff") != Some(1))
+}
+
+fn apply_power_throttling(on: bool) -> Result<(), String> {
+    if on {
+        sys::reg_delete_val(Hive::Hklm, POWER_THROTTLING_KEY, "PowerThrottlingOff")
+    } else {
+        sys::reg_set_u32(Hive::Hklm, POWER_THROTTLING_KEY, "PowerThrottlingOff", 1)
+    }
+}
+
+// --- MouseDataQueueSize / KeyboardDataQueueSize ---
+
+pub fn read_mouse_queue_size() -> u32 {
+    sys::reg_get_u32(Hive::Hklm, MOUCLASS_PARAMS, "MouseDataQueueSize").unwrap_or(0)
+}
+
+pub fn apply_mouse_queue_size(v: u32) -> Result<(), String> {
+    if v == 0 {
+        sys::reg_delete_val(Hive::Hklm, MOUCLASS_PARAMS, "MouseDataQueueSize")
+    } else {
+        sys::reg_set_u32(Hive::Hklm, MOUCLASS_PARAMS, "MouseDataQueueSize", v)
+    }
+}
+
+fn read_mouse_queue_flag() -> Option<bool> {
+    Some(read_mouse_queue_size() == 100)
+}
+
+fn apply_mouse_queue_flag(on: bool) -> Result<(), String> {
+    apply_mouse_queue_size(if on { 100 } else { 0 })
+}
+
+pub fn read_keyboard_queue_size() -> u32 {
+    sys::reg_get_u32(Hive::Hklm, KBDCLASS_PARAMS, "KeyboardDataQueueSize").unwrap_or(0)
+}
+
+pub fn apply_keyboard_queue_size(v: u32) -> Result<(), String> {
+    if v == 0 {
+        sys::reg_delete_val(Hive::Hklm, KBDCLASS_PARAMS, "KeyboardDataQueueSize")
+    } else {
+        sys::reg_set_u32(Hive::Hklm, KBDCLASS_PARAMS, "KeyboardDataQueueSize", v)
+    }
+}
+
+fn read_keyboard_queue_flag() -> Option<bool> {
+    Some(read_keyboard_queue_size() == 100)
+}
+
+fn apply_keyboard_queue_flag(on: bool) -> Result<(), String> {
+    apply_keyboard_queue_size(if on { 100 } else { 0 })
+}
+
+// --- Windows Platform Binary Table (DisableWpbtExecution) ---
+
+fn read_wpbt() -> Option<bool> {
+    Some(sys::reg_get_u32(Hive::Hklm, SESSION_MANAGER_KEY, "DisableWpbtExecution") != Some(1))
+}
+
+fn apply_wpbt(on: bool) -> Result<(), String> {
+    if on {
+        sys::reg_delete_val(Hive::Hklm, SESSION_MANAGER_KEY, "DisableWpbtExecution")
+    } else {
+        sys::reg_set_u32(Hive::Hklm, SESSION_MANAGER_KEY, "DisableWpbtExecution", 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4317,8 +4647,8 @@ mod tests {
             assert!(!t.detail.is_empty(), "{}: пустое подробное описание", t.title);
             assert!(!t.icon.is_empty(), "{}: нет иконки", t.title);
         }
-        // Всего твиков: 18 базовых + 23 кастомизации + 37 приватности + 5 безопасности + 13 задач.
-        assert_eq!(TWEAKS.len(), 96);
+        // Всего твиков: 18 базовых + 23 кастомизации + 37 приватности + 5 безопасности + 8 разного + 13 задач.
+        assert_eq!(TWEAKS.len(), 104);
         // «Отказ от согласия» — единственный твик категории с положительным статусом.
         let positive: Vec<&str> = privacy
             .iter()
@@ -4340,8 +4670,8 @@ mod tests {
         }
     }
 
-    /// Пять категорий твиков: «Базовое», «Кастомизация», «Приватность»,
-    /// «Безопасность» и «Задачи»; каждый твик относится ровно к одной.
+    /// Шесть категорий твиков: «Базовое», «Кастомизация», «Приватность»,
+    /// «Безопасность», «Разное» и «Задачи»; каждый твик относится ровно к одной.
     #[test]
     fn only_three_categories_are_used() {
         let mut cats: Vec<&str> = TWEAKS.iter().flat_map(|t| t.cats.iter().copied()).collect();
@@ -4354,7 +4684,8 @@ mod tests {
                 "Безопасность",
                 "Задачи",
                 "Кастомизация",
-                "Приватность"
+                "Приватность",
+                "Разное"
             ]
         );
         for t in TWEAKS {
@@ -4527,6 +4858,40 @@ mod tests {
             apply_tweak(t, initial).unwrap();
             sys::invalidate_task_cache();
             assert_eq!(read_state(t), Some(initial), "{}: после отката", title);
+        }
+    }
+
+    /// Категория «Разное»: 8 твиков по порядку, у всех заполнены тексты и иконки.
+    #[test]
+    fn misc_category_matches_reference() {
+        let misc: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Разное")).collect();
+        let titles: Vec<&str> = misc.iter().map(|t| t.title).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "NetworkThrottlingIndex",
+                "SystemResponsiveness",
+                "TSX",
+                "LargeSystemCache",
+                "Power Throttling",
+                "MouseDataQueueSize",
+                "KeyboardDataQueueSize",
+                "Windows Platform Binary Table",
+            ]
+        );
+        for t in &misc {
+            assert!(!t.desc.is_empty(), "{}: пустое описание", t.title);
+            assert!(!t.detail.is_empty(), "{}: пустое подробное описание", t.title);
+            assert!(!t.icon.is_empty(), "{}: нет иконки", t.title);
+            assert!(!t.needs_reboot, "{}: перезагрузка не должна требоваться", t.title);
+        }
+    }
+
+    /// Все твики «Разного» реально переключаются и откатываются.
+    #[test]
+    fn misc_tweaks_toggle_and_revert() {
+        for t in TWEAKS.iter().filter(|t| t.in_cat("Разное")) {
+            toggle_and_revert(t);
         }
     }
 
