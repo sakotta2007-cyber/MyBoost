@@ -7454,7 +7454,11 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 match self.page {
                     Page::Home => {
-                        self.header(ui, "Главная", "Состояние компьютера в реальном времени");
+                        let home_subtitle = format!(
+                            "Состояние компьютера в реальном времени · v{}",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                        self.header(ui, "Главная", &home_subtitle);
                         self.home(ui);
                     }
                     Page::Tweaks => {
