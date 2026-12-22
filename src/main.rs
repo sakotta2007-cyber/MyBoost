@@ -99,6 +99,7 @@ const TWEAK_CATS: &[(&str, &str)] = &[
     ("Кастомизация", regular::PAINT_BRUSH),
     ("Приватность", regular::USER),
     ("Безопасность", regular::SHIELD_CHECK),
+    ("Задачи", regular::CHECK_SQUARE_OFFSET),
     (POWER_CAT, regular::BATTERY_CHARGING_VERTICAL),
 ];
 
@@ -983,6 +984,14 @@ const SECURITY_GROUPS: &[(&str, &str)] = &[
     ("Микрокод и CPU-митигации", "Spectre v2"),
     ("Сеть, фильтры и DRM", "HDCP"),
     ("Защитник Windows", "Отключение дефендера Windows"),
+];
+
+/// Заголовки групп внутри категории «Задачи».
+const TASK_GROUPS: &[(&str, &str)] = &[
+    ("Системные задачи", "Задачи Windows Insider (Flighting)"),
+    ("Диагностика и анализ", "Авто-определение прокси"),
+    ("Сеть и корпоративные функции", "Удалённое управление"),
+    ("Обслуживание системы", "Задачи, связанные с HDD"),
 ];
 
 /// Заголовок группы карточек внутри категории «Базовое».
@@ -3624,6 +3633,7 @@ impl App {
                 | Some("Кастомизация")
                 | Some("Приватность")
                 | Some("Безопасность")
+                | Some("Задачи")
         );
         let job_active = self.apply_job.is_some();
         let pending_count = self.pending_tweaks.len();
@@ -3822,6 +3832,7 @@ impl App {
                                         Some("Кастомизация") => CUSTOM_GROUPS,
                                         Some("Приватность") => PRIVACY_GROUPS,
                                         Some("Безопасность") => SECURITY_GROUPS,
+                                        Some("Задачи") => TASK_GROUPS,
                                         _ => &[],
                                     };
                                     if let Some((heading, _)) =

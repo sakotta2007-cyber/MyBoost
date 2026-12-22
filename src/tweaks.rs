@@ -1405,6 +1405,189 @@ pub static TWEAKS: &[Tweak] = &[
         read: read_defender_disabled,
         apply: apply_defender_disabled,
     },
+    // ---------- Категория «Задачи»: задания планировщика Windows ----------
+    Tweak {
+        title: "Задачи Windows Insider (Flighting)",
+        desc: "Фоновые задания программы Windows Insider подменяют системные компоненты и отправляют отчёты о тестировании новых функций.",
+        detail: "Отключает четыре задачи: Flighting\\OneSettings\\RefreshCache, Flighting\\FeatureConfig\\UsageDataFlushing, Flighting\\FeatureConfig\\ReconcileFeatures и Flighting\\FeatureConfig\\UsageDataReporting. Они относятся к программе предпросмотра Windows Insider: обновляют конфигурацию функций, отправляют данные об использовании и согласуют набор компонентов. Если вы не участвуете в программе Insider, задачи можно спокойно отключить; отсутствующие в системе задачи пропускаются.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::WINDOWS_LOGO,
+        needs_reboot: false,
+        read: read_tasks_flighting,
+        apply: apply_tasks_flighting,
+    },
+    Tweak {
+        title: "Карты и локация",
+        desc: "Следит за актуальностью офлайн-карт и показывает системные уведомления о местоположении.",
+        detail: "Отключает задачи MapsToastTask и MapsUpdateTask (загрузка офлайн-карт и уведомления приложения «Карты»), а также Location\\Notifications и Location\\WindowsActionDialog (системные уведомления и диалоги, связанные с геолокацией). На настольном ПК без GPS задачи обычно не нужны; после отключения перестанут приходить уведомления о местоположении и обновления карт.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::MAP_TRIFOLD,
+        needs_reboot: false,
+        read: read_tasks_maps,
+        apply: apply_tasks_maps,
+    },
+    Tweak {
+        title: "Мобильная сеть",
+        desc: "Обновляет метаданные операторов мобильной связи для сотовых модемов и SIM-карт.",
+        detail: "Отключает задачу Mobile Broadband Accounts\\MNO Metadata Parser. Она периодически загружает справочник операторов (MNO) для мобильных широкополосных подключений. Если на ПК нет сотового модема или SIM-карты, задача не нужна.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::BROADCAST,
+        needs_reboot: false,
+        read: read_tasks_mobile,
+        apply: apply_tasks_mobile,
+    },
+    Tweak {
+        title: "Авто-определение прокси",
+        desc: "Задача Proxy инициирует быструю оценку томов Autochk сразу после входа в систему.",
+        detail: "Отключает задачу Autochk\\Proxy. Она запускается после входа в систему и проверяет, не нужно ли выполнить отложенную проверку диска (chkdsk) при следующей перезагрузке, а также связана с определением параметров прокси. Если вы редко выключаете ПК кнопкой питания и не используете прокси, фоновую задачу можно отключить. При включённой задаче Windows проверяет тома после некорректного завершения работы.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::GLOBE,
+        needs_reboot: false,
+        read: read_tasks_proxy,
+        apply: apply_tasks_proxy,
+    },
+    Tweak {
+        title: "Авто-проверка производительности",
+        desc: "Режим простоя запускает тест WinSAT, оценивающий графику, память и SSD для индекса Experience Index.",
+        detail: "Отключает задачу Maintenance\\WinSAT. Windows периодически запускает WinSAT в простое, чтобы измерить производительность процессора, памяти, графики и диска и обновить индекс производительности. Тест нагружает систему и может будить диски; ручной запуск WinSAT по-прежнему доступен.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::GAUGE,
+        needs_reboot: false,
+        read: read_tasks_winsat,
+        apply: apply_tasks_winsat,
+    },
+    Tweak {
+        title: "Установка и удаление языков",
+        desc: "Контролирует загрузку, синхронизацию и очистку языковых компонентов после изменения настроек региона.",
+        detail: "Отключает пять задач: International\\Synchronize Language Settings, LanguageComponentsInstaller\\Installation, LanguageComponentsInstaller\\ReconcileLanguageResources, LanguageComponentsInstaller\\Uninstallation и MUI\\LPRemove. Они обслуживают установку, удаление и синхронизацию языковых пакетов и компонентов интерфейса. Если язык и раскладка уже настроены, задачи можно отключить; для установки нового языка их потребуется включить обратно.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::TRANSLATE,
+        needs_reboot: false,
+        read: read_tasks_languages,
+        apply: apply_tasks_languages,
+    },
+    Tweak {
+        title: "Синхронизация Microsoft",
+        desc: "Синхронизирует персональные настройки аккаунта Microsoft между устройствами.",
+        detail: "Отключает задачи SettingSync\\BackgroundUploadTask и SettingSync\\NetworkStateChangeTask. Они запускают фоновую загрузку параметров учётной записи (темы, паролей, раскладки, настроек проводника) при изменении сети. Если вы используете локальную учётную запись или не хотите синхронизировать настройки между устройствами, задачи можно отключить.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::CLOUD_ARROW_UP,
+        needs_reboot: false,
+        read: read_tasks_settingsync,
+        apply: apply_tasks_settingsync,
+    },
+    Tweak {
+        title: "Microsoft Store",
+        desc: "Контролирует лицензии Store, перечень запрещённых приложений и возможность пуш-установки программ.",
+        detail: "Отключает задачи PushToInstall\\Registration и PushToInstall\\LoginCheck. Служба PushToInstall отвечает за удалённую установку приложений из Microsoft Store на устройство и проверку входа в учётную запись. Если вы не пользуетесь Store и ставите программы из других источников, задачи можно отключить; уже установленные приложения продолжат работать.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::SHOPPING_BAG,
+        needs_reboot: false,
+        read: read_tasks_store,
+        apply: apply_tasks_store,
+    },
+    Tweak {
+        title: "Задачи для анализа",
+        desc: "Комплект задач RAC и Power Efficiency собирает метрики быстродействия и энергоэффективности ПК во время простоя.",
+        detail: "Отключает задачи Power Efficiency Diagnostics\\AnalyzeSystem (анализ энергоэффективности и сбор отчётов о причинах повышенного расхода энергии) и AppListBackup\\Backup (резервное копирование списка установленных приложений для восстановления и диагностики). После отключения Windows перестанет собирать эти метрики в фоне; отчёты можно запустить вручную.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::CHART_LINE_UP,
+        needs_reboot: false,
+        read: read_tasks_analysis,
+        apply: apply_tasks_analysis,
+    },
+    Tweak {
+        title: "Задачи для диагностики",
+        desc: "Большой пул диагностических задач проверяет файловую систему, память и хранилище, планируя автоматический ремонт.",
+        detail: "Отключает 14 задач диагностики и обслуживания: Chkdsk\\ProactiveScan, Diagnosis\\RecommendedTroubleshootingScanner, Diagnosis\\Scheduled, DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector и DiskDiagnosticResolver, DiskFootprint\\Diagnostics, DiskFootprint\\StorageSense, MemoryDiagnostic\\RunFullMemoryDiagnostic, MemoryDiagnostic\\ProcessMemoryDiagnosticEvents, Power Efficiency Diagnostics\\AnalyzeSystem, BrokerInfrastructure\\BgTaskRegistrationMaintenanceTask, ApplicationData\\appuriverifierdaily, ApplicationData\\appuriverifierinstall и WindowsColorSystem\\Calibration Loader. Они проверяют диски и память, собирают диагностические данные, запускают обслуживание и калибровку цветов. Отключение уменьшает фоновую активность и избавляет от внезапных проверок, но автоматическая диагностика проблем выполняться не будет. Отсутствующие в системе задачи пропускаются.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::WRENCH,
+        needs_reboot: false,
+        read: read_tasks_diagnostics,
+        apply: apply_tasks_diagnostics,
+    },
+    Tweak {
+        title: "Удалённое управление",
+        desc: "Задание RemoteAssistance готовит систему к сеансу помощи через msra.exe и прослушивает приглашения MSTSC.",
+        detail: "Отключает задачу RemoteAssistance\\RemoteAssistanceTask. Она обслуживает встроенное «Удалённое управление» Windows: принимает приглашения на сеанс помощи и подготавливает окружение для msra.exe. Если вы не пользуетесь удалённой поддержкой, задача не нужна.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::DESKTOP,
+        needs_reboot: false,
+        read: read_tasks_remote_assistance,
+        apply: apply_tasks_remote_assistance,
+    },
+    Tweak {
+        title: "Обновление политики",
+        desc: "Корпоративные задания для AD Rights Management, Work Folders и профилей roaming.",
+        detail: "Отключает четыре задачи: AD RMS Rights Policy Template Management (Automated) и (Manual) из папки Active Directory Rights Management Services Client, а также User Profile Service\\HiveUploadTask и Work Folders\\Work Folders Logon Synchronization. Они обновляют шаблоны политик AD RMS, выгружают профиль пользователя и синхронизируют рабочие папки при входе. На домашнем ПК без корпоративной инфраструктуры задачи можно отключить.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::BUILDINGS,
+        needs_reboot: false,
+        read: read_tasks_policy,
+        apply: apply_tasks_policy,
+    },
+    Tweak {
+        title: "Задачи, связанные с HDD",
+        desc: "Плановая дефрагментация и сканирование целостности данных классических HDD.",
+        detail: "Отключает задачи Data Integrity Scan\\Data Integrity Scan, Data Integrity Scan\\Data Integrity Scan for Crash Recovery, Data Integrity Scan\\Data Integrity Check And Scan и Defrag\\ScheduledDefrag. Windows перестанет автоматически проверять целостность данных и запускать плановую дефрагментацию дисков (на SSD — оптимизацию/TRIM). Для SSD это допустимо, но на классических HDD лучше оставить задачу или запускать дефрагментацию вручную.",
+        cats: &["Задачи"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::HARD_DRIVES,
+        needs_reboot: false,
+        read: read_tasks_hdd,
+        apply: apply_tasks_hdd,
+    },
 ];
 
 pub fn read_state(t: &Tweak) -> Option<bool> {
@@ -1508,23 +1691,37 @@ fn all_tasks_disabled(paths: &[&str]) -> Option<bool> {
 }
 
 /// Отключает (`disabled = true`) или включает все существующие задачи из списка.
+///
+/// Некоторые системные задачи защищены Windows и не меняют состояние даже от
+/// имени администратора («Отказано в доступе»). Если остальные задачи набора
+/// успешно переведены в целевое состояние, такие задачи пропускаются; ошибка
+/// возвращается только когда цель не достигнута.
 fn set_tasks_disabled(paths: &[&str], disabled: bool) -> Result<(), String> {
     let existing: Vec<&str> = paths
         .iter()
         .copied()
         .filter(|p| sys::task_disabled(p).is_some())
         .collect();
-    let mut first: Option<String> = None;
-    for p in existing {
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let mut errors: Vec<String> = Vec::new();
+    for p in &existing {
         if let Err(e) = sys::set_task_enabled(p, !disabled) {
-            if first.is_none() {
-                first = Some(e);
-            }
+            errors.push(e);
         }
     }
-    match first {
-        Some(e) => Err(e),
-        None => Ok(()),
+    sys::invalidate_task_cache();
+    let reached = match all_tasks_disabled(paths) {
+        Some(all_disabled) => all_disabled == disabled,
+        None => true,
+    };
+    if reached {
+        Ok(())
+    } else {
+        Err(errors.into_iter().next().unwrap_or_else(|| {
+            "не удалось изменить задачи планировщика".to_string()
+        }))
     }
 }
 
@@ -3788,6 +3985,118 @@ fn apply_defender_disabled(on: bool) -> Result<(), String> {
     sys::run_ps_as_system(defender_script(on), "defender").map(|_| ())
 }
 
+// ============================================================
+//  Задачи: наборы заданий планировщика Windows
+// ============================================================
+
+const TASKS_FLIGHTING: &[&str] = &[
+    "\\Microsoft\\Windows\\Flighting\\OneSettings\\RefreshCache",
+    "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\UsageDataFlushing",
+    "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\ReconcileFeatures",
+    "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\UsageDataReporting",
+];
+
+const TASKS_MAPS: &[&str] = &[
+    "\\Microsoft\\Windows\\Maps\\MapsToastTask",
+    "\\Microsoft\\Windows\\Maps\\MapsUpdateTask",
+    "\\Microsoft\\Windows\\Location\\Notifications",
+    "\\Microsoft\\Windows\\Location\\WindowsActionDialog",
+];
+
+const TASKS_MOBILE: &[&str] =
+    &["\\Microsoft\\Windows\\Mobile Broadband Accounts\\MNO Metadata Parser"];
+
+const TASKS_PROXY: &[&str] = &["\\Microsoft\\Windows\\Autochk\\Proxy"];
+
+const TASKS_WINSAT: &[&str] = &["\\Microsoft\\Windows\\Maintenance\\WinSAT"];
+
+const TASKS_LANGUAGES: &[&str] = &[
+    "\\Microsoft\\Windows\\International\\Synchronize Language Settings",
+    "\\Microsoft\\Windows\\LanguageComponentsInstaller\\Installation",
+    "\\Microsoft\\Windows\\LanguageComponentsInstaller\\ReconcileLanguageResources",
+    "\\Microsoft\\Windows\\LanguageComponentsInstaller\\Uninstallation",
+    "\\Microsoft\\Windows\\MUI\\LPRemove",
+];
+
+const TASKS_SETTINGSYNC: &[&str] = &[
+    "\\Microsoft\\Windows\\SettingSync\\BackgroundUploadTask",
+    "\\Microsoft\\Windows\\SettingSync\\NetworkStateChangeTask",
+];
+
+const TASKS_STORE: &[&str] = &[
+    "\\Microsoft\\Windows\\PushToInstall\\Registration",
+    "\\Microsoft\\Windows\\PushToInstall\\LoginCheck",
+];
+
+const TASKS_ANALYSIS: &[&str] = &[
+    "\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem",
+    "\\Microsoft\\Windows\\AppListBackup\\Backup",
+];
+
+const TASKS_DIAGNOSTICS: &[&str] = &[
+    "\\Microsoft\\Windows\\Chkdsk\\ProactiveScan",
+    "\\Microsoft\\Windows\\Diagnosis\\RecommendedTroubleshootingScanner",
+    "\\Microsoft\\Windows\\Diagnosis\\Scheduled",
+    "\\Microsoft\\Windows\\DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector",
+    "\\Microsoft\\Windows\\DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticResolver",
+    "\\Microsoft\\Windows\\DiskFootprint\\Diagnostics",
+    "\\Microsoft\\Windows\\DiskFootprint\\StorageSense",
+    "\\Microsoft\\Windows\\MemoryDiagnostic\\RunFullMemoryDiagnostic",
+    "\\Microsoft\\Windows\\MemoryDiagnostic\\ProcessMemoryDiagnosticEvents",
+    "\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem",
+    "\\Microsoft\\Windows\\BrokerInfrastructure\\BgTaskRegistrationMaintenanceTask",
+    "\\Microsoft\\Windows\\ApplicationData\\appuriverifierdaily",
+    "\\Microsoft\\Windows\\ApplicationData\\appuriverifierinstall",
+    "\\Microsoft\\Windows\\WindowsColorSystem\\Calibration Loader",
+];
+
+const TASKS_REMOTE_ASSISTANCE: &[&str] =
+    &["\\Microsoft\\Windows\\RemoteAssistance\\RemoteAssistanceTask"];
+
+const TASKS_POLICY: &[&str] = &[
+    "\\Microsoft\\Windows\\Active Directory Rights Management Services Client\\AD RMS Rights Policy Template Management (Automated)",
+    "\\Microsoft\\Windows\\Active Directory Rights Management Services Client\\AD RMS Rights Policy Template Management (Manual)",
+    "\\Microsoft\\Windows\\User Profile Service\\HiveUploadTask",
+    "\\Microsoft\\Windows\\Work Folders\\Work Folders Logon Synchronization",
+];
+
+const TASKS_HDD: &[&str] = &[
+    "\\Microsoft\\Windows\\Data Integrity Scan\\Data Integrity Scan",
+    "\\Microsoft\\Windows\\Data Integrity Scan\\Data Integrity Scan for Crash Recovery",
+    "\\Microsoft\\Windows\\Data Integrity Scan\\Data Integrity Check And Scan",
+    "\\Microsoft\\Windows\\Defrag\\ScheduledDefrag",
+];
+
+/// Пары функций «прочитать состояние / переключить задачи» для каждого набора.
+macro_rules! task_bundle {
+    ($read:ident, $apply:ident, $tasks:ident) => {
+        fn $read() -> Option<bool> {
+            all_tasks_disabled($tasks)
+        }
+        fn $apply(on: bool) -> Result<(), String> {
+            set_tasks_disabled($tasks, on)
+        }
+    };
+}
+
+task_bundle!(read_tasks_flighting, apply_tasks_flighting, TASKS_FLIGHTING);
+task_bundle!(read_tasks_maps, apply_tasks_maps, TASKS_MAPS);
+task_bundle!(read_tasks_mobile, apply_tasks_mobile, TASKS_MOBILE);
+task_bundle!(read_tasks_proxy, apply_tasks_proxy, TASKS_PROXY);
+task_bundle!(read_tasks_winsat, apply_tasks_winsat, TASKS_WINSAT);
+task_bundle!(read_tasks_languages, apply_tasks_languages, TASKS_LANGUAGES);
+task_bundle!(read_tasks_settingsync, apply_tasks_settingsync, TASKS_SETTINGSYNC);
+task_bundle!(read_tasks_store, apply_tasks_store, TASKS_STORE);
+task_bundle!(read_tasks_analysis, apply_tasks_analysis, TASKS_ANALYSIS);
+task_bundle!(read_tasks_diagnostics, apply_tasks_diagnostics, TASKS_DIAGNOSTICS);
+task_bundle!(
+    read_tasks_remote_assistance,
+    apply_tasks_remote_assistance,
+    TASKS_REMOTE_ASSISTANCE
+);
+task_bundle!(read_tasks_policy, apply_tasks_policy, TASKS_POLICY);
+task_bundle!(read_tasks_hdd, apply_tasks_hdd, TASKS_HDD);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4008,8 +4317,8 @@ mod tests {
             assert!(!t.detail.is_empty(), "{}: пустое подробное описание", t.title);
             assert!(!t.icon.is_empty(), "{}: нет иконки", t.title);
         }
-        // Всего твиков в приложении: 18 базовых + 23 кастомизации + 37 приватности + 5 безопасности.
-        assert_eq!(TWEAKS.len(), 83);
+        // Всего твиков: 18 базовых + 23 кастомизации + 37 приватности + 5 безопасности + 13 задач.
+        assert_eq!(TWEAKS.len(), 96);
         // «Отказ от согласия» — единственный твик категории с положительным статусом.
         let positive: Vec<&str> = privacy
             .iter()
@@ -4031,8 +4340,8 @@ mod tests {
         }
     }
 
-    /// В приложении остались только четыре категории: «Базовое», «Кастомизация»,
-    /// «Приватность» и «Безопасность»; каждый твик относится ровно к одной.
+    /// Пять категорий твиков: «Базовое», «Кастомизация», «Приватность»,
+    /// «Безопасность» и «Задачи»; каждый твик относится ровно к одной.
     #[test]
     fn only_three_categories_are_used() {
         let mut cats: Vec<&str> = TWEAKS.iter().flat_map(|t| t.cats.iter().copied()).collect();
@@ -4040,7 +4349,13 @@ mod tests {
         cats.dedup();
         assert_eq!(
             cats,
-            vec!["Базовое", "Безопасность", "Кастомизация", "Приватность"]
+            vec![
+                "Базовое",
+                "Безопасность",
+                "Задачи",
+                "Кастомизация",
+                "Приватность"
+            ]
         );
         for t in TWEAKS {
             assert_eq!(
@@ -4213,5 +4528,143 @@ mod tests {
             sys::invalidate_task_cache();
             assert_eq!(read_state(t), Some(initial), "{}: после отката", title);
         }
+    }
+
+    /// Категория «Задачи»: 13 твиков по порядку, у всех заполнены тексты и иконки.
+    #[test]
+    fn tasks_category_matches_reference() {
+        let tasks: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Задачи")).collect();
+        let titles: Vec<&str> = tasks.iter().map(|t| t.title).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Задачи Windows Insider (Flighting)",
+                "Карты и локация",
+                "Мобильная сеть",
+                "Авто-определение прокси",
+                "Авто-проверка производительности",
+                "Установка и удаление языков",
+                "Синхронизация Microsoft",
+                "Microsoft Store",
+                "Задачи для анализа",
+                "Задачи для диагностики",
+                "Удалённое управление",
+                "Обновление политики",
+                "Задачи, связанные с HDD",
+            ]
+        );
+        for t in &tasks {
+            assert!(!t.desc.is_empty(), "{}: пустое описание", t.title);
+            assert!(!t.detail.is_empty(), "{}: пустое подробное описание", t.title);
+            assert!(!t.icon.is_empty(), "{}: нет иконки", t.title);
+            assert!(!t.positive, "{}: задачи должны иметь positive = false", t.title);
+            assert!(!t.needs_reboot, "{}: задачам не нужна перезагрузка", t.title);
+        }
+    }
+
+    /// Живая проверка категории «Задачи»: для каждого набора реально включает,
+    /// затем отключает все его задачи и возвращает исходное состояние каждой задачи.
+    /// Меняет планировщик, поэтому запускается только вручную:
+    /// `cargo test --release live_tasks_category_roundtrip -- --ignored --nocapture`
+    #[test]
+    #[ignore = "меняет задачи планировщика и возвращает их обратно; запускать вручную"]
+    fn live_tasks_category_roundtrip() {
+        let tasks: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Задачи")).collect();
+        assert_eq!(tasks.len(), 13);
+        let mut total_found = 0usize;
+        let mut total_paths = 0usize;
+        for t in tasks {
+            let paths: &[&str] = match t.title {
+                "Задачи Windows Insider (Flighting)" => TASKS_FLIGHTING,
+                "Карты и локация" => TASKS_MAPS,
+                "Мобильная сеть" => TASKS_MOBILE,
+                "Авто-определение прокси" => TASKS_PROXY,
+                "Авто-проверка производительности" => TASKS_WINSAT,
+                "Установка и удаление языков" => TASKS_LANGUAGES,
+                "Синхронизация Microsoft" => TASKS_SETTINGSYNC,
+                "Microsoft Store" => TASKS_STORE,
+                "Задачи для анализа" => TASKS_ANALYSIS,
+                "Задачи для диагностики" => TASKS_DIAGNOSTICS,
+                "Удалённое управление" => TASKS_REMOTE_ASSISTANCE,
+                "Обновление политики" => TASKS_POLICY,
+                "Задачи, связанные с HDD" => TASKS_HDD,
+                other => panic!("неизвестный набор задач: {}", other),
+            };
+            let initial_state = read_state(t);
+            let initial: Vec<(&str, Option<bool>)> = paths
+                .iter()
+                .map(|p| (*p, sys::task_disabled(p)))
+                .collect();
+            let existing: Vec<(&str, bool)> = initial
+                .iter()
+                .filter_map(|(p, s)| s.map(|d| (*p, d)))
+                .collect();
+            total_paths += paths.len();
+            total_found += existing.len();
+            assert!(
+                !existing.is_empty(),
+                "{}: ни одна задача не найдена в системе",
+                t.title
+            );
+            println!(
+                "{}: найдено {} из {} задач",
+                t.title,
+                existing.len(),
+                paths.len()
+            );
+            for (p, _) in &initial {
+                if sys::task_disabled(p).is_none() {
+                    println!("  отсутствует: {}", p);
+                }
+            }
+
+            // Включаем все существующие задачи набора.
+            apply_tweak(t, false).unwrap();
+            sys::invalidate_task_cache();
+            assert_eq!(read_state(t), Some(false), "{}: не включились задачи", t.title);
+
+            // Отключаем все существующие задачи набора.
+            apply_tweak(t, true).unwrap();
+            sys::invalidate_task_cache();
+            assert_eq!(read_state(t), Some(true), "{}: не отключились задачи", t.title);
+
+            // Возвращаем исходное состояние каждой существующей задачи.
+            // Защищённую задачу Windows может не дать включить — тогда она
+            // остаётся в исходном отключённом состоянии, и это нормально.
+            for (p, was_disabled) in &existing {
+                if sys::set_task_enabled(p, !*was_disabled).is_err() {
+                    sys::invalidate_task_cache();
+                    assert_eq!(
+                        sys::task_disabled(p),
+                        Some(*was_disabled),
+                        "{}: задача {} не восстановлена",
+                        t.title,
+                        p
+                    );
+                }
+            }
+            sys::invalidate_task_cache();
+            for (p, was_disabled) in &existing {
+                assert_eq!(
+                    sys::task_disabled(p),
+                    Some(*was_disabled),
+                    "{}: задача {} не восстановлена",
+                    t.title,
+                    p
+                );
+            }
+            assert_eq!(
+                read_state(t),
+                initial_state,
+                "{}: состояние набора не восстановлено",
+                t.title
+            );
+        }
+        println!(
+            "Итого: найдено {} из {} задач в {} наборах",
+            total_found,
+            total_paths,
+            TWEAKS.iter().filter(|t| t.in_cat("Задачи")).count()
+        );
     }
 }

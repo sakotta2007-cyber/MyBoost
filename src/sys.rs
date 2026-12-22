@@ -512,11 +512,11 @@ pub fn set_task_enabled(path: &str, enabled: bool) -> Result<(), String> {
     invalidate_task_cache();
     match res {
         Ok((true, _)) => Ok(()),
-        Ok((false, msg)) => Err(if msg.is_empty() {
-            format!("schtasks: не удалось изменить задачу {}", path)
-        } else {
-            format!("schtasks {}: {}", path, msg)
-        }),
+        Ok((false, _)) => Err(format!(
+            "не удалось {} задачу планировщика {} (она защищена Windows или нет прав)",
+            if enabled { "включить" } else { "отключить" },
+            path
+        )),
         Err(e) => Err(e),
     }
 }
