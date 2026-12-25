@@ -82,8 +82,6 @@ impl FixCategory {
 /// Пункт левого меню вкладки «Исправления» (подвкладки/категории).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum FixView {
-    Popular,
-    All,
     Possible,
     Category(FixCategory),
 }
@@ -91,8 +89,6 @@ pub enum FixView {
 impl FixView {
     pub fn label(self) -> String {
         match self {
-            FixView::Popular => "Популярные".into(),
-            FixView::All => "Все исправления".into(),
             FixView::Possible => "Возможные проблемы".into(),
             FixView::Category(c) => c.label().into(),
         }
@@ -101,8 +97,6 @@ impl FixView {
     pub fn icon(self) -> &'static str {
         use egui_phosphor::regular as r;
         match self {
-            FixView::Popular => r::STAR,
-            FixView::All => r::LIST_CHECKS,
             FixView::Possible => r::WARNING,
             FixView::Category(c) => c.icon(),
         }
@@ -191,6 +185,7 @@ pub struct FixDef {
 }
 
 impl FixDef {
+    #[allow(dead_code)]
     pub fn is_builtin(&self) -> bool {
         matches!(self.imp, FixImpl::Builtin { .. })
     }
@@ -238,22 +233,12 @@ fn is_found(found: &[FoundFix], def: &FixDef) -> bool {
 /// Сколько карточек в пункте левого меню (для счётчика).
 pub fn view_count(view: FixView, found: &[FoundFix]) -> usize {
     match view {
-        FixView::Popular => catalog().iter().filter(|d| d.is_builtin()).count(),
-        FixView::All => catalog().len(),
         FixView::Possible => found.len(),
         FixView::Category(c) => catalog().iter().filter(|d| d.category == c).count(),
     }
 }
 
-/// Отбор и сортировка карточек для выбранного пункта меню.
-/// Используется в UI (`fixes_page`) и покрывается юнит-тестами.
-pub fn list(view: FixView, sort: FixSort, found: &[FoundFix]) -> Vec<&'static FixDef> {
-    let mut items: Vec<&'static FixDef> = match view {
-        FixView::Popular => catalog().iter().filter(|d| d.is_builtin()).collect(),
-        FixView::All => catalog().iter().collect(),
-        FixView::Possible => found.iter().map(|f| f.def).collect(),
-        FixView::Category(c) => catalog().iter().filter(|d| d.category == c).collect(),
-    };
+fn sort_list(items: &mut Vec<&'static FixDef>, sort: FixSort, found: &[FoundFix]) {
     match sort {
         FixSort::Priority => items.sort_by(|a, b| {
             a.priority
@@ -275,6 +260,16 @@ pub fn list(view: FixView, sort: FixSort, found: &[FoundFix]) -> Vec<&'static Fi
                 .then_with(|| a.title.cmp(b.title))
         }),
     }
+}
+
+/// Отбор и сортировка карточек для выбранного пункта меню.
+/// Используется в UI (`fixes_page`) и покрывается юнит-тестами.
+pub fn list(view: FixView, sort: FixSort, found: &[FoundFix]) -> Vec<&'static FixDef> {
+    let mut items: Vec<&'static FixDef> = match view {
+        FixView::Possible => found.iter().map(|f| f.def).collect(),
+        FixView::Category(c) => catalog().iter().filter(|d| d.category == c).collect(),
+    };
+    sort_list(&mut items, sort, found);
     items
 }
 
@@ -1987,12 +1982,7 @@ mod tests {
             assert!(!FixView::Category(catg).label().is_empty());
         }
         // Счётчики левого меню.
-        assert_eq!(
-            view_count(FixView::Popular, &[]),
-            builtin
-        );
-        assert_eq!(view_count(FixView::All, &[]), cat.len());
-
+        assert_eq!(FixView::Possible.label(), "Возможные проблемы");
         let found = scan();
         for f in &found {
             println!("найдено: {} — {}", f.def.id, f.detail);
@@ -2004,17 +1994,6 @@ mod tests {
     fn filtering_and_sorting_work() {
         let found = scan();
         let total = catalog().len();
-        let builtin = catalog().iter().filter(|d| d.is_builtin()).count();
-
-        // «Популярные» — только встроенные, «Все исправления» — весь каталог.
-        let popular = list(FixView::Popular, FixSort::Priority, &found);
-        assert_eq!(popular.len(), builtin);
-        assert!(popular.iter().all(|d| d.is_builtin()));
-        let all = list(FixView::All, FixSort::Priority, &found);
-        assert_eq!(all.len(), total);
-        for w in all.windows(2) {
-            assert!(w[0].priority <= w[1].priority, "сортировка по важности нарушена");
-        }
 
         // Можно выбрать все 12 категорий и получить непустой отфильтрованный список.
         let mut sum = 0usize;
@@ -2027,13 +2006,15 @@ mod tests {
         }
         assert_eq!(sum, total);
 
-        // По названию — алфавитный порядок.
-        let by_name = list(FixView::All, FixSort::Name, &found);
-        for w in by_name.windows(2) {
+        // По названию — алфавитный порядок (на полном каталоге).
+        let mut all: Vec<&'static FixDef> = catalog().iter().collect();
+        sort_list(&mut all, FixSort::Name, &found);
+        for w in all.windows(2) {
             assert!(w[0].title.to_lowercase() <= w[1].title.to_lowercase());
         }
         // По категории — неубывание номера категории.
-        let by_cat = list(FixView::All, FixSort::Category, &found);
+        let mut by_cat: Vec<&'static FixDef> = catalog().iter().collect();
+        sort_list(&mut by_cat, FixSort::Category, &found);
         for w in by_cat.windows(2) {
             assert!(cat_order(w[0].category) <= cat_order(w[1].category));
         }
@@ -2045,7 +2026,8 @@ mod tests {
 
         // «Сначала найденные».
         if !found.is_empty() {
-            let by_status = list(FixView::All, FixSort::Status, &found);
+            let mut by_status: Vec<&'static FixDef> = catalog().iter().collect();
+            sort_list(&mut by_status, FixSort::Status, &found);
             assert!(found.iter().any(|f| f.def.id == by_status[0].id));
         }
         // Синтетическая находка для проверки сортировки независимо от системы.
@@ -2054,7 +2036,8 @@ mod tests {
             def: target,
             detail: "тест".into(),
         }];
-        let by_status = list(FixView::All, FixSort::Status, &fake);
+        let mut by_status: Vec<&'static FixDef> = catalog().iter().collect();
+        sort_list(&mut by_status, FixSort::Status, &fake);
         assert_eq!(by_status[0].id, target.id);
         assert_eq!(by_status.len(), total);
         let possible = list(FixView::Possible, FixSort::Priority, &fake);

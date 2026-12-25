@@ -49,7 +49,7 @@ const WHITE: Color32 = Color32::WHITE;
 /// Сколько точек хранит каждый спарклайн (обновление раз в 2 с → 2 минуты).
 const HISTORY_LEN: usize = 60;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Home,
     Tweaks,
@@ -78,9 +78,9 @@ const NAV: [(Page, &str, &str); 6] = [
     (Page::Home, "Главная", regular::HOUSE),
     (Page::Tweaks, "Оптимизация", regular::SLIDERS_HORIZONTAL),
     (Page::Fixes, "Исправления", regular::FIRST_AID_KIT),
-    (Page::Games, "Игры", regular::GAME_CONTROLLER),
     (Page::Dispatcher, "Диспетчер", regular::GAUGE),
     (Page::Tools, "Инструменты", regular::WRENCH),
+    (Page::Games, "Игры", regular::GAME_CONTROLLER),
 ];
 
 fn page_icon(page: Page) -> &'static str {
@@ -97,19 +97,35 @@ fn page_title(page: Page) -> &'static str {
         .unwrap_or("MyBoost")
 }
 
+/// Фиксированный порядок пунктов левого меню вкладки «Исправления».
+const FIX_MENU_ORDER: [FixView; 13] = [
+    FixView::Possible,
+    FixView::Category(fixes::FixCategory::Security),
+    FixView::Category(fixes::FixCategory::System),
+    FixView::Category(fixes::FixCategory::Applications),
+    FixView::Category(fixes::FixCategory::Devices),
+    FixView::Category(fixes::FixCategory::Updates),
+    FixView::Category(fixes::FixCategory::Virtualization),
+    FixView::Category(fixes::FixCategory::Storage),
+    FixView::Category(fixes::FixCategory::Display),
+    FixView::Category(fixes::FixCategory::Audio),
+    FixView::Category(fixes::FixCategory::Gaming),
+    FixView::Category(fixes::FixCategory::Networking),
+    FixView::Category(fixes::FixCategory::Other),
+];
 /// Категория «Электропитание» — не твики, а отдельная панель управления схемами.
 const POWER_CAT: &str = "Электропитание";
 
-/// Категории вкладки «Оптимизация»: «Базовое», «Кастомизация», «Приватность»,
-/// «Безопасность» и «Электропитание». Пункт «Все твики» рисуется отдельно (первым).
+/// Категории вкладки «Оптимизация» в фиксированном порядке.
+/// Пункт «Все твики» рисуется отдельно (первым).
 const TWEAK_CATS: &[(&str, &str)] = &[
     ("Базовое", regular::WRENCH),
     ("Кастомизация", regular::PAINT_BRUSH),
     ("Приватность", regular::USER),
     ("Безопасность", regular::SHIELD_CHECK),
-    ("Разное", regular::DOTS_THREE),
     ("Задачи", regular::CHECK_SQUARE_OFFSET),
     (POWER_CAT, regular::BATTERY_CHARGING_VERTICAL),
+    ("Разное", regular::DOTS_THREE),
 ];
 
 /// Ширина панели слева в свёрнутом (только иконки) и раскрытом виде.
@@ -416,7 +432,7 @@ struct App {
     fix_scan_busy: bool,
     /// id исправления, которое применяется прямо сейчас.
     fix_busy: Option<&'static str>,
-    /// Выбранный пункт меню «Исправлений»: Популярные / Все / Возможные проблемы / категория.
+    /// Выбранный пункт меню «Исправлений»: Возможные проблемы / категория.
     fix_view: FixView,
     fixes_sort: FixSort,
     /// Раскрытые карточки исправлений (по id).
@@ -2495,7 +2511,7 @@ impl App {
             found_fixes: Vec::new(),
             fix_scan_busy: false,
             fix_busy: None,
-            fix_view: FixView::Popular,
+            fix_view: FixView::Possible,
             fixes_sort: FixSort::Priority,
             fix_expanded: HashSet::new(),
         };
@@ -5466,10 +5482,9 @@ impl App {
         let items = fixes::list(selected_view, sort_now, &self.found_fixes);
         let expanded = self.fix_expanded.clone();
 
-        let mut views: Vec<FixView> = vec![FixView::Popular, FixView::All, FixView::Possible];
-        views.extend(fixes::FixCategory::ALL.iter().copied().map(FixView::Category));
-        let counts: Vec<(FixView, usize)> = views
-            .into_iter()
+        let counts: Vec<(FixView, usize)> = FIX_MENU_ORDER
+            .iter()
+            .copied()
             .map(|v| (v, fixes::view_count(v, &self.found_fixes)))
             .collect();
 
@@ -5860,7 +5875,6 @@ impl App {
                 },
             );
         });
-
         if let Some(v) = new_view {
             self.fix_view = v;
         }
@@ -6182,7 +6196,6 @@ impl App {
                 },
             );
         });
-
         if let Some(cat) = new_cat {
             self.tweak_cat = cat;
             if cat == Some(POWER_CAT)
@@ -8040,5 +8053,60 @@ impl eframe::App for App {
         self.games_delete_window(&ctx);
         self.toast_overlay(&ctx);
         widgets::window_resize_handles(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod menu_order_tests {
+    use super::*;
+
+    #[test]
+    fn menu_orders_are_fixed_as_requested() {
+        let nav: Vec<Page> = NAV.iter().map(|(p, _, _)| *p).collect();
+        assert_eq!(
+            nav,
+            vec![
+                Page::Home,
+                Page::Tweaks,
+                Page::Fixes,
+                Page::Dispatcher,
+                Page::Tools,
+                Page::Games,
+            ]
+        );
+
+        let tweak_names: Vec<&str> = TWEAK_CATS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            tweak_names,
+            vec![
+                "Базовое",
+                "Кастомизация",
+                "Приватность",
+                "Безопасность",
+                "Задачи",
+                "Электропитание",
+                "Разное",
+            ]
+        );
+
+        let fix_labels: Vec<String> = FIX_MENU_ORDER.iter().map(|v| v.label()).collect();
+        assert_eq!(
+            fix_labels,
+            vec![
+                "Возможные проблемы",
+                "Безопасность",
+                "Система",
+                "Программы",
+                "Устройства",
+                "Обновления",
+                "Виртуализация",
+                "Хранение",
+                "Дисплей",
+                "Звук",
+                "Игры",
+                "Сеть",
+                "Другое",
+            ]
+        );
     }
 }
