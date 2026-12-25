@@ -6,8 +6,11 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, LUID};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FreeLibrary, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LUID,
+};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation,
     LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
@@ -17,6 +20,14 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Console::{
+    AllocConsole, FillConsoleOutputAttribute, FillConsoleOutputCharacterW,
+    GetConsoleScreenBufferInfo, GetConsoleWindow, GetStdHandle, SetConsoleCursorPosition,
+    SetConsoleTextAttribute, SetConsoleTitleW, WriteConsoleW, BACKGROUND_BLUE,
+    CONSOLE_SCREEN_BUFFER_INFO, COORD, FOREGROUND_BLUE, FOREGROUND_GREEN, FOREGROUND_INTENSITY,
+    FOREGROUND_RED, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::ProcessStatus::{
     GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
 };
@@ -26,7 +37,7 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{SHLoadIndirectString, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST, MB_ICONERROR,
     MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE,
@@ -365,6 +376,85 @@ pub fn purge_standby_list() -> Result<(), String> {
     }
 }
 
+/// Тон строки консольного отчёта.
+#[derive(Clone, Copy)]
+pub enum ConsoleTone {
+    Header,
+    Text,
+    Success,
+    Error,
+}
+
+/// Показывает отдельное консольное окно (как у BoosterX): синий фон в стиле
+/// PowerShell, цветные строки отчёта и автоматиное закрытие через `hold_secs`.
+pub fn console_report(title: &str, lines: &[(&str, ConsoleTone)], hold_secs: u64) {
+    unsafe {
+        let existing = GetConsoleWindow();
+        let mut created = false;
+        if existing.is_null() {
+            if AllocConsole() == 0 {
+                return;
+            }
+            created = true;
+        }
+        let title_w = wide(title);
+        SetConsoleTitleW(title_w.as_ptr());
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out == INVALID_HANDLE_VALUE {
+            return;
+        }
+        const BG_BLUE: u16 = BACKGROUND_BLUE;
+        const FG_WHITE: u16 = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+        const FG_CYAN: u16 = FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
+        const FG_GREEN: u16 = FOREGROUND_GREEN | FOREGROUND_INTENSITY;
+        const FG_YELLOW: u16 = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY;
+        if created {
+            // Закрашиваем весь буфер синим фоном, как в окне PowerShell.
+            let attr = BG_BLUE | FG_WHITE;
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+            if GetConsoleScreenBufferInfo(out, &mut info) != 0 {
+                let cells = (info.dwSize.X.max(1) as u32)
+                    .saturating_mul(info.dwSize.Y.max(1) as u32);
+                let mut written = 0u32;
+                FillConsoleOutputCharacterW(
+                    out,
+                    b' ' as u16,
+                    cells,
+                    COORD { X: 0, Y: 0 },
+                    &mut written,
+                );
+                FillConsoleOutputAttribute(out, attr, cells, COORD { X: 0, Y: 0 }, &mut written);
+                SetConsoleCursorPosition(out, COORD { X: 0, Y: 0 });
+            }
+            SetConsoleTextAttribute(out, attr);
+        }
+        for (text, tone) in lines {
+            let fg = match tone {
+                ConsoleTone::Header => FG_CYAN,
+                ConsoleTone::Text => FG_WHITE,
+                ConsoleTone::Success => FG_GREEN,
+                ConsoleTone::Error => FG_YELLOW,
+            };
+            SetConsoleTextAttribute(out, BG_BLUE | fg);
+            let w: Vec<u16> = text.encode_utf16().collect();
+            let mut written = 0u32;
+            WriteConsoleW(
+                out,
+                w.as_ptr(),
+                w.len() as u32,
+                &mut written,
+                std::ptr::null(),
+            );
+            let nl: [u16; 2] = [b'\r' as u16, b'\n' as u16];
+            WriteConsoleW(out, nl.as_ptr(), nl.len() as u32, &mut written, std::ptr::null());
+        }
+        SetConsoleTextAttribute(out, BG_BLUE | FG_WHITE);
+    }
+    if hold_secs > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(hold_secs));
+    }
+}
+
 fn push_bcd(
     out: &mut Vec<(String, String)>,
     id: &mut String,
@@ -564,7 +654,7 @@ fn filetime_to_secs(ft: &FILETIME) -> f64 {
 
 /// Имена запущенных процессов в нижнем регистре (без «.exe»).
 pub fn running_process_names() -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
+    let mut out = std::collections::HashSet::with_capacity(256);
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap as isize == -1 {
@@ -574,10 +664,11 @@ pub fn running_process_names() -> std::collections::HashSet<String> {
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut pe) != 0 {
             loop {
-                let name = from_wide(&pe.szExeFile).to_lowercase();
-                let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+                let raw = from_wide(&pe.szExeFile);
+                let lower = raw.to_lowercase();
+                let name = lower.strip_suffix(".exe").unwrap_or(lower.as_str());
                 if !name.is_empty() {
-                    out.insert(name);
+                    out.insert(name.to_string());
                 }
                 if Process32NextW(snap, &mut pe) == 0 {
                     break;
@@ -589,8 +680,47 @@ pub fn running_process_names() -> std::collections::HashSet<String> {
     out
 }
 
+/// Есть ли среди запущенных процессов хотя бы одно из имён (в нижнем регистре, без «.exe»).
+/// Не строит HashSet всех процессов — быстрее для проверки игры или списка из 1–3 имён.
+pub fn any_process_running(wanted: &[&str]) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == -1 {
+            return false;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let raw = from_wide(&pe.szExeFile);
+                let lower = if raw.is_ascii() {
+                    let mut s = raw;
+                    s.make_ascii_lowercase();
+                    s
+                } else {
+                    raw.to_lowercase()
+                };
+                let name = lower.strip_suffix(".exe").unwrap_or(lower.as_str());
+                if wanted.contains(&name) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
 pub fn collect_processes() -> Vec<ProcInfo> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(256);
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap as isize == -1 {
@@ -649,7 +779,7 @@ pub fn collect_processes() -> Vec<ProcInfo> {
         }
         CloseHandle(snap);
     }
-    out.sort_by(|a, b| b.ws_mb.partial_cmp(&a.ws_mb).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| b.ws_mb.total_cmp(&a.ws_mb));
     out
 }
 
@@ -708,6 +838,8 @@ pub struct SystemInfo {
     pub power_plan: String,
     pub power_guid: String,
     pub cpu_count: usize,
+    /// Номинальная тактовая частота процессора, МГц (0 — неизвестно).
+    pub cpu_mhz: u32,
     /// Загрузка процессора за интервал между двумя замерами, 0–100 %.
     pub cpu_load_pct: f32,
     /// Сырые счётчики `GetSystemTimes` для расчёта следующего замера.
@@ -803,9 +935,74 @@ pub fn clean_dir(p: &Path) -> (u64, u32) {
     (freed, errs)
 }
 
+/// Номера точек восстановления MyBoost (по описанию `MyBoost:*`), по возрастанию.
+fn myboost_restore_points() -> Vec<u32> {
+    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; \
+Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction SilentlyContinue | \
+Where-Object { $_.Description -like 'MyBoost:*' } | Sort-Object SequenceNumber | \
+ForEach-Object { $_.SequenceNumber }";
+    let Ok((true, out)) = run_hidden(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ],
+    ) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|l| l.trim().trim_start_matches('\u{feff}').parse::<u32>().ok())
+        .collect()
+}
+
+/// Удаляет конкретную точку восстановления через `SRRemoveRestorePoint`.
+fn remove_restore_point(seq: u32) -> Result<(), String> {
+    type SrRemoveRestorePoint = unsafe extern "system" fn(u32) -> u32;
+    let dll: Vec<u16> = "srclient.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let module = LoadLibraryW(dll.as_ptr());
+        if module.is_null() {
+            return Err("не удалось загрузить srclient.dll".into());
+        }
+        let proc = GetProcAddress(module, b"SRRemoveRestorePoint\0".as_ptr());
+        let Some(proc) = proc else {
+            FreeLibrary(module);
+            return Err("в srclient.dll нет SRRemoveRestorePoint".into());
+        };
+        let func: SrRemoveRestorePoint = std::mem::transmute(proc);
+        let code = func(seq);
+        FreeLibrary(module);
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(format!("SRRemoveRestorePoint({}) вернул {}", seq, code))
+        }
+    }
+}
+
+/// Оставляет только самую свежую точку восстановления MyBoost: старые удаляются,
+/// чтобы каждая очередная «Применить» заменяла предыдущую, а не копила точки.
+fn prune_old_myboost_restore_points() {
+    let points = myboost_restore_points();
+    if points.len() <= 1 {
+        return;
+    }
+    for seq in &points[..points.len() - 1] {
+        let _ = remove_restore_point(*seq);
+    }
+}
+
 /// Создаёт точку восстановления Windows с указанным описанием.
 /// На время вызова снимает суточное ограничение частоты точек восстановления
 /// (`SystemRestorePointCreationFrequency`), затем возвращает прежнее значение.
+/// Предыдущие точки восстановления MyBoost заменяются новой (остаётся одна).
 pub fn create_restore_point(description: &str) -> Result<(), String> {
     const SR_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore";
     let prev_freq = reg_get_u32(Hive::Hklm, SR_KEY, "SystemRestorePointCreationFrequency");
@@ -852,6 +1049,9 @@ catch {{ Write-Output ('ERR:' + $_.Exception.Message); exit 1 }}"
         None => {
             let _ = reg_delete_val(Hive::Hklm, SR_KEY, "SystemRestorePointCreationFrequency");
         }
+    }
+    if result.is_ok() {
+        prune_old_myboost_restore_points();
     }
     result
 }
@@ -990,20 +1190,33 @@ fn performance_memory_mb() -> (f64, f64) {
     (0.0, 0.0)
 }
 
+/// Размер системного кэша (включая standby-список), МБ.
+pub fn system_cache_mb() -> f64 {
+    performance_memory_mb().1
+}
+
+fn nvidia_smi_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let smi_path = Path::new(&sysroot)
+            .join("System32")
+            .join("nvidia-smi.exe");
+        if smi_path.is_file() {
+            smi_path.to_string_lossy().into_owned()
+        } else {
+            "nvidia-smi.exe".to_string()
+        }
+    })
+}
+
 /// Метрики GPU за один вызов `nvidia-smi`: (загрузка %, частота чипа МГц, частота памяти МГц).
 /// Если `nvidia-smi` недоступен, загрузка берётся через WMI GPU Engine, частоты — 0.
+/// WMI-запрос кэшируется на 15 секунд: запуск PowerShell каждые 2 секунды
+/// на системах без NVIDIA слишком дорогой.
 fn gpu_metrics() -> (f32, u32, u32) {
-    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let smi_path = Path::new(&sysroot)
-        .join("System32")
-        .join("nvidia-smi.exe");
-    let smi = if smi_path.is_file() {
-        smi_path.to_string_lossy().into_owned()
-    } else {
-        "nvidia-smi.exe".to_string()
-    };
     if let Ok((true, out)) = run_hidden(
-        &smi,
+        nvidia_smi_path(),
         &[
             "--query-gpu=utilization.gpu,clocks.current.graphics,clocks.current.memory",
             "--format=csv,noheader,nounits",
@@ -1026,6 +1239,16 @@ fn gpu_metrics() -> (f32, u32, u32) {
             }
         }
     }
+    static FALLBACK: OnceLock<Mutex<Option<(Instant, (f32, u32, u32))>>> = OnceLock::new();
+    let cache = FALLBACK.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, val)) = *guard {
+            if now.duration_since(at) < Duration::from_secs(15) {
+                return val;
+            }
+        }
+    }
     let raw = run_ps(
         "(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | Measure-Object -Property UtilizationPercentage -Sum).Sum",
     );
@@ -1036,7 +1259,11 @@ fn gpu_metrics() -> (f32, u32, u32) {
         .parse::<f32>()
         .unwrap_or(0.0)
         .clamp(0.0, 100.0);
-    (load, 0, 0)
+    let result = (load, 0, 0);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, result));
+    }
+    result
 }
 
 pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
@@ -1114,6 +1341,7 @@ pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
         power_plan: String::new(),
         power_guid: String::new(),
         cpu_count: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8),
+        cpu_mhz: 0,
         cpu_load_pct,
         cpu_idle_ticks: idle_ticks,
         cpu_kernel_ticks: kernel_ticks,
@@ -1138,26 +1366,130 @@ pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
         .unwrap_or_else(|| "Неизвестный ЦП".into())
         .trim()
         .to_string();
+        info.cpu_mhz = reg_get_u32(
+            Hive::Hklm,
+            "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            "~MHz",
+        )
+        .unwrap_or(0);
         info.gpu_name = reg_get_str(
             Hive::Hklm,
             "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
             "DriverDesc",
         )
         .unwrap_or_else(|| "Неизвестно".into());
-        info.temp_mb = dir_size_mb(&temp_dir());
-        info.d3d_mb = dir_size_mb(&paths_d3d());
-        info.nv_mb = dir_size_mb(&paths_nv());
-        info.power_plan = run_ps(
+        // Размеры кэшей считаются отдельным фоновым потоком (см. CleanupSizes),
+        // чтобы не задерживать первый снимок системы на «Главной».
+        let (plan, plan_guid) = active_power_plan();
+        info.power_plan = if plan.is_empty() {
+            "Неизвестно".into()
+        } else {
+            plan
+        };
+        info.power_guid = plan_guid;
+    }
+    // Медленный замер обновляет статичные поля сам; живой — берёт их из прошлого снимка.
+    // Размеры кэшей приходят отдельным сообщением, поэтому всегда сохраняем их из прошлого.
+    if let Some(p) = prev {
+        info.temp_mb = p.temp_mb;
+        info.d3d_mb = p.d3d_mb;
+        info.nv_mb = p.nv_mb;
+        if !slow {
+            info.os_name = p.os_name.clone();
+            info.cpu_name = p.cpu_name.clone();
+            info.cpu_mhz = p.cpu_mhz;
+            info.gpu_name = p.gpu_name.clone();
+            info.power_plan = p.power_plan.clone();
+            info.power_guid = p.power_guid.clone();
+        }
+    }
+    info
+}
+
+/// Разворачивает MUI-ссылку вида `@C:\Windows\...\powrprof.dll,-19` в локализованную строку.
+fn resolve_mui_string(raw: &str) -> Option<String> {
+    if !raw.starts_with('@') {
+        return Some(raw.to_string());
+    }
+    // В реестре путь часто записан как `@%SystemRoot%\system32\powrprof.dll,-19`;
+    // SHLoadIndirectString не раскрывает переменные окружения сам.
+    let lower = raw.to_ascii_lowercase();
+    let source = if let Some(pos) = lower.find("%systemroot%") {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let token_len = "%systemroot%".len();
+        let mut s = String::with_capacity(raw.len() + sysroot.len());
+        s.push_str(&raw[..pos]);
+        s.push_str(&sysroot);
+        s.push_str(&raw[pos + token_len..]);
+        s
+    } else {
+        raw.to_string()
+    };
+    let load = |spec: &str| -> Option<String> {
+        let src = wide(spec);
+        let mut buf = [0u16; 512];
+        let hr = unsafe {
+            SHLoadIndirectString(
+                src.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                std::ptr::null(),
+            )
+        };
+        if hr < 0 {
+            return None;
+        }
+        let text = from_wide(&buf);
+        let text = text.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        }
+    };
+    if let Some(text) = load(&source) {
+        return Some(text);
+    }
+    // Некоторые значения в реестре содержат после ресурса текст-подсказку
+    // (`@...dll,-19,Ultimate Performance`) — SHLoadIndirectString его не принимает.
+    if let Some(first) = source.find(',') {
+        if let Some(second) = source[first + 1..].find(',').map(|i| first + 1 + i) {
+            if let Some(text) = load(&source[..second]) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// Активная схема электропитания: (локализованное название, GUID).
+/// Быстрый путь — реестр + SHLoadIndirectString; WMI/PowerShell только как резерв.
+fn active_power_plan() -> (String, String) {
+    const KEY: &str = "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes";
+    let mut guid = reg_get_str(Hive::Hklm, KEY, "ActivePowerScheme")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mut name = String::new();
+    if !guid.is_empty() {
+        let sub = format!("{}\\{}", KEY, guid);
+        if let Some(raw) = reg_get_str(Hive::Hklm, &sub, "FriendlyName") {
+            if let Some(resolved) = resolve_mui_string(&raw) {
+                name = resolved;
+            }
+        }
+    }
+    if name.is_empty() {
+        name = run_ps(
             "(Get-CimInstance -Namespace root/cimv2/power -ClassName Win32_PowerPlan -Filter 'IsActive=True').ElementName",
         )
         .trim()
         .trim_start_matches('\u{feff}')
         .to_string();
-        if info.power_plan.is_empty() {
-            info.power_plan = "Неизвестно".into();
-        }
+    }
+    if guid.is_empty() {
         if let Ok((_, out)) = run_hidden("powercfg.exe", &["/getactivescheme"]) {
-            info.power_guid = out
+            guid = out
                 .split_whitespace()
                 .map(|t| t.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != '-'))
                 .find(|t| t.len() == 36 && t.matches('-').count() == 4)
@@ -1165,20 +1497,22 @@ pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
                 .to_ascii_lowercase();
         }
     }
-    // Медленный замер обновляет статичные поля сам; живой — берёт их из прошлого снимка.
-    if !slow {
-        if let Some(p) = prev {
-            info.os_name = p.os_name.clone();
-            info.cpu_name = p.cpu_name.clone();
-            info.gpu_name = p.gpu_name.clone();
-            info.temp_mb = p.temp_mb;
-            info.d3d_mb = p.d3d_mb;
-            info.nv_mb = p.nv_mb;
-            info.power_plan = p.power_plan.clone();
-            info.power_guid = p.power_guid.clone();
-        }
-    }
-    info
+    (name, guid)
+}
+
+/// Суммарный размер временных файлов и кэшей шейдеров, МБ (для «Главной»).
+/// Три каталога обходятся параллельно, чтобы не ждать самый большой из них.
+pub fn collect_cleanup_sizes() -> (f64, f64, f64) {
+    std::thread::scope(|s| {
+        let temp = s.spawn(|| dir_size_mb(&temp_dir()));
+        let d3d = s.spawn(|| dir_size_mb(&paths_d3d()));
+        let nv = dir_size_mb(&paths_nv());
+        (
+            temp.join().unwrap_or(0.0),
+            d3d.join().unwrap_or(0.0),
+            nv,
+        )
+    })
 }
 
 // ============================================================
@@ -1218,7 +1552,7 @@ pub fn collect_services() -> Vec<SvcInfo> {
             path: v.get("PathName").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         })
         .collect();
-    out.sort_by(|a, b| a.display.to_lowercase().cmp(&b.display.to_lowercase()));
+    out.sort_by_cached_key(|s| s.display.to_lowercase());
     out
 }
 
@@ -1452,4 +1786,29 @@ pub fn delete_startup(item: &StartupItem) -> Result<String, String> {
         }
     }
     Ok(format!("Убрано из автозагрузки: {}", item.name))
+}
+
+#[cfg(test)]
+mod power_plan_tests {
+    use super::*;
+
+    #[test]
+    fn active_power_plan_is_detected() {
+        let (name, _guid) = active_power_plan();
+        assert!(!name.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod restore_point_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "создаёт новую точку восстановления и удаляет старые точки MyBoost; запускать вручную"]
+    fn live_create_restore_point_replaces_old() {
+        create_restore_point("MyBoost: перед применением твиков").unwrap();
+        let points = myboost_restore_points();
+        println!("MyBoost restore points after replace: {:?}", points);
+        assert_eq!(points.len(), 1);
+    }
 }

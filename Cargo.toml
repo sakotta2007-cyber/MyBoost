@@ -1,6 +1,6 @@
 [package]
 name = "myboost"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 description = "MyBoost — панель управления и оптимизации Windows"
 
@@ -20,7 +20,10 @@ features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_Storage_FileSystem",
+    "Win32_Graphics_Gdi",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
@@ -28,5 +31,7 @@ features = [
 ]
 
 [profile.release]
-opt-level = 2
+opt-level = 3
+lto = "thin"
+codegen-units = 1
 strip = true

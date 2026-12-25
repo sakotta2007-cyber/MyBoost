@@ -84,6 +84,18 @@ pub fn builtin_game(id: &str) -> Option<&'static GameDef> {
     BUILTIN_GAMES.iter().find(|g| g.id == id)
 }
 
+/// Встроенная игра по названию (без учёта регистра) — для сопоставления
+/// с результатами автопоиска.
+pub fn builtin_by_title(title: &str) -> Option<&'static GameDef> {
+    let t = title.trim().to_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    BUILTIN_GAMES
+        .iter()
+        .find(|g| g.title.to_lowercase() == t)
+}
+
 // ============================================================
 //  Данные: игры, пресеты, хранилище
 // ============================================================
@@ -94,12 +106,15 @@ pub struct CustomGame {
     pub name: String,
     /// Полный путь к файлу конфига игры.
     pub path: String,
+    /// Путь к исполняемому файлу игры (необязательно).
+    pub exe: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct Preset {
     pub id: String,
     pub name: String,
+    #[allow(dead_code)]
     pub builtin: bool,
     /// Содержимое файлов пресета: (ключ файла, текст).
     pub files: Vec<(String, String)>,
@@ -110,6 +125,8 @@ pub struct Store {
     pub custom_games: Vec<CustomGame>,
     /// Ручные пути к папкам конфигов встроенных игр (id игры → путь).
     pub overrides: std::collections::HashMap<String, String>,
+    /// Пути к exe встроенных игр (id игры → путь), найденные автоопределением.
+    pub exes: std::collections::HashMap<String, String>,
     /// Пользовательские пресеты по id игры.
     pub presets: std::collections::HashMap<String, Vec<Preset>>,
 }
@@ -154,6 +171,7 @@ pub fn load_store() -> Store {
             let id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
             let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
             let path = item.get("path").and_then(Value::as_str).unwrap_or("").trim();
+            let exe = item.get("exe").and_then(Value::as_str).unwrap_or("").trim();
             if id.is_empty() || name.is_empty() {
                 continue;
             }
@@ -161,18 +179,12 @@ pub fn load_store() -> Store {
                 id: id.to_string(),
                 name: name.to_string(),
                 path: path.to_string(),
+                exe: exe.to_string(),
             });
         }
     }
-    if let Some(obj) = root.get("overrides").and_then(Value::as_object) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                if !s.trim().is_empty() {
-                    store.overrides.insert(k.clone(), s.to_string());
-                }
-            }
-        }
-    }
+    store.overrides = read_str_map(&root, "overrides");
+    store.exes = read_str_map(&root, "exes");
     if let Some(obj) = root.get("presets").and_then(Value::as_object) {
         for (game_id, arr) in obj {
             let Some(arr) = arr.as_array() else { continue };
@@ -208,6 +220,28 @@ pub fn load_store() -> Store {
     store
 }
 
+fn read_str_map(root: &Value, key: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if let Some(obj) = root.get(key).and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                if !s.trim().is_empty() {
+                    out.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn string_map_value(map: &std::collections::HashMap<String, String>) -> Value {
+    let mut obj = Map::new();
+    for (k, v) in map {
+        obj.insert(k.clone(), Value::String(v.clone()));
+    }
+    Value::Object(obj)
+}
+
 pub fn save_store(store: &Store) -> Result<(), String> {
     let mut root = Map::new();
     let custom: Vec<Value> = store
@@ -218,15 +252,13 @@ pub fn save_store(store: &Store) -> Result<(), String> {
                 "id": g.id,
                 "name": g.name,
                 "path": g.path,
+                "exe": g.exe,
             })
         })
         .collect();
     root.insert("custom_games".into(), Value::Array(custom));
-    let mut overrides = Map::new();
-    for (k, v) in &store.overrides {
-        overrides.insert(k.clone(), Value::String(v.clone()));
-    }
-    root.insert("overrides".into(), Value::Object(overrides));
+    root.insert("overrides".into(), string_map_value(&store.overrides));
+    root.insert("exes".into(), string_map_value(&store.exes));
     let mut presets = Map::new();
     for (game_id, list) in &store.presets {
         let arr: Vec<Value> = list
@@ -288,6 +320,40 @@ pub fn all_presets(store: &Store, game_id: &str) -> Vec<Preset> {
     out
 }
 
+/// Сколько пресетов у игры (без копирования содержимого cfg/ini).
+pub fn preset_count(store: &Store, game_id: &str) -> usize {
+    let builtin = if game_id == FORTNITE_ID { 1 } else { 0 };
+    builtin + store.presets.get(game_id).map_or(0, Vec::len)
+}
+
+/// Краткая информация о пресете для списка в UI (без содержимого файлов).
+#[derive(Clone, Debug)]
+pub struct PresetSummary {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+}
+
+/// Список пресетов игры без копирования больших текстов конфигов.
+pub fn preset_summaries(store: &Store, game_id: &str) -> Vec<PresetSummary> {
+    let mut out = Vec::with_capacity(preset_count(store, game_id));
+    if game_id == FORTNITE_ID {
+        out.push(PresetSummary {
+            id: "builtin-fortnite-my-cfg".to_string(),
+            name: "Мой Fortnite cfg".to_string(),
+            builtin: true,
+        });
+    }
+    if let Some(list) = store.presets.get(game_id) {
+        out.extend(list.iter().map(|p| PresetSummary {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            builtin: false,
+        }));
+    }
+    out
+}
+
 /// Сохраняет текущее содержимое редактора как пользовательский пресет.
 pub fn add_user_preset(
     store: &mut Store,
@@ -333,19 +399,28 @@ pub fn delete_user_preset(store: &mut Store, game_id: &str, preset_id: &str) -> 
     removed
 }
 
-pub fn add_custom_game(store: &mut Store, name: &str, path: &str) -> Result<CustomGame, String> {
+/// Добавляет свою игру. Допустимо не указывать конфиг, если указан exe
+/// (например, для игры, найденной автопоиском).
+pub fn add_custom_game_with_exe(
+    store: &mut Store,
+    name: &str,
+    path: &str,
+    exe: &str,
+) -> Result<CustomGame, String> {
     let name = name.trim();
     let path = path.trim();
+    let exe = exe.trim();
     if name.is_empty() {
         return Err("Введите название игры".into());
     }
-    if path.is_empty() {
-        return Err("Укажите путь к файлу конфига игры".into());
+    if path.is_empty() && exe.is_empty() {
+        return Err("Укажите путь к файлу конфига или файл запуска игры".into());
     }
     let game = CustomGame {
         id: unique_id("custom"),
         name: name.to_string(),
         path: path.to_string(),
+        exe: exe.to_string(),
     };
     store.custom_games.push(game.clone());
     Ok(game)
@@ -460,13 +535,94 @@ pub fn targets_found(targets: &[ApplyFile]) -> bool {
         .unwrap_or(false)
 }
 
+/// Найден ли конфиг игры — без построения списка `ApplyFile` и лишних аллокаций.
+/// Семантика совпадает с `targets_found(&resolve_targets(...))`.
+pub fn config_found(game_id: &str, custom: Option<&CustomGame>, store: &Store) -> bool {
+    if builtin_game(game_id).is_some() {
+        return resolve_fortnite_dir(store).exists();
+    }
+    if let Some(game) = custom {
+        let trimmed = game.path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let path = Path::new(trimmed);
+        if path.exists() {
+            return true;
+        }
+        return path
+            .parent()
+            .map(|p| !p.as_os_str().is_empty() && p.exists())
+            .unwrap_or(false);
+    }
+    false
+}
+
 /// Запущен ли процесс игры (по списку имён процессов).
 pub fn processes_running(processes: &[&str]) -> bool {
-    if processes.is_empty() {
+    sys::any_process_running(processes)
+}
+
+/// Имена процессов игры в нижнем регистре без `.exe`.
+/// Для встроенных игр берётся список из `GameDef`, для своих — имя exe.
+pub fn process_names(game_id: &str, custom: Option<&CustomGame>) -> Vec<String> {
+    if let Some(def) = builtin_game(game_id) {
+        return def.processes.iter().map(|p| p.to_string()).collect();
+    }
+    if let Some(game) = custom {
+        let exe = game.exe.trim();
+        if !exe.is_empty() {
+            if let Some(stem) = Path::new(exe).file_stem().and_then(|s| s.to_str()) {
+                let stem = stem.trim().to_lowercase();
+                if !stem.is_empty() {
+                    return vec![stem];
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Запущена ли игра (встроенная или своя).
+pub fn game_running(game_id: &str, custom: Option<&CustomGame>) -> bool {
+    if let Some(def) = builtin_game(game_id) {
+        return processes_running(def.processes);
+    }
+    let names = process_names(game_id, custom);
+    if names.is_empty() {
         return false;
     }
-    let running = sys::running_process_names();
-    processes.iter().any(|p| running.contains(*p))
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    processes_running(&refs)
+}
+
+/// Путь к exe игры: у своих игр — из записи, у встроенных — из `Store.exes`.
+pub fn game_exe(game_id: &str, custom: Option<&CustomGame>, store: &Store) -> String {
+    if let Some(game) = custom {
+        return game.exe.clone();
+    }
+    store.exes.get(game_id).cloned().unwrap_or_default()
+}
+
+/// Запускает игру из указанного exe.
+pub fn launch_game(exe: &str) -> Result<(), String> {
+    let exe = exe.trim();
+    if exe.is_empty() {
+        return Err("Не указан файл запуска игры".into());
+    }
+    let path = Path::new(exe);
+    if !path.is_file() {
+        return Err(format!("Файл запуска не найден: {}", exe));
+    }
+    let mut cmd = std::process::Command::new(path);
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            cmd.current_dir(dir);
+        }
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("не удалось запустить {}: {}", path.display(), e))
 }
 
 // ============================================================
@@ -647,14 +803,14 @@ fn backup_dirs(game_id: &str) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn backup_count(game_id: &str) -> usize {
-    backup_dirs(game_id).len()
-}
-
-pub fn latest_backup_name(game_id: &str) -> Option<String> {
-    backup_dirs(game_id)
+/// Количество бэкапов и имя последнего за одно чтение каталога.
+pub fn backup_info(game_id: &str) -> (usize, Option<String>) {
+    let dirs = backup_dirs(game_id);
+    let count = dirs.len();
+    let latest = dirs
         .last()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    (count, latest)
 }
 
 fn prune_backups(game_id: &str) {
@@ -983,12 +1139,72 @@ mod tests {
     #[test]
     fn custom_game_add_and_delete() {
         let mut store = Store::default();
-        assert!(add_custom_game(&mut store, "", "C:\\a.cfg").is_err());
-        assert!(add_custom_game(&mut store, "Game", "  ").is_err());
-        let g = add_custom_game(&mut store, "My Game", "C:\\Games\\a.cfg").unwrap();
+        assert!(add_custom_game_with_exe(&mut store, "", "C:\\a.cfg", "").is_err());
+        assert!(add_custom_game_with_exe(&mut store, "Game", "  ", "").is_err());
+        let g = add_custom_game_with_exe(&mut store, "My Game", "C:\\Games\\a.cfg", "").unwrap();
         assert_eq!(store.custom_games.len(), 1);
+        assert!(g.exe.is_empty());
         assert!(delete_custom_game(&mut store, &g.id));
         assert!(store.custom_games.is_empty());
+    }
+
+    #[test]
+    fn custom_game_with_exe_allows_empty_config() {
+        let mut store = Store::default();
+        assert!(add_custom_game_with_exe(&mut store, "Game", "", "").is_err());
+        let g = add_custom_game_with_exe(
+            &mut store,
+            "  Detected  ",
+            "",
+            "  C:\\Games\\Detected\\game.exe  ",
+        )
+        .unwrap();
+        assert_eq!(g.name, "Detected");
+        assert!(g.path.is_empty());
+        assert_eq!(g.exe, "C:\\Games\\Detected\\game.exe");
+    }
+
+    #[test]
+    fn process_names_for_builtin_and_custom() {
+        assert!(process_names(FORTNITE_ID, None)
+            .iter()
+            .any(|p| p == "fortniteclient-win64-shipping"));
+        let custom = CustomGame {
+            id: "custom-1".into(),
+            name: "My Game".into(),
+            path: String::new(),
+            exe: "C:\\Games\\My Game\\MyGame.exe".into(),
+        };
+        assert_eq!(
+            process_names("custom-1", Some(&custom)),
+            vec!["mygame".to_string()]
+        );
+        assert!(process_names("custom-2", None).is_empty());
+        let empty_exe = CustomGame {
+            exe: String::new(),
+            ..custom
+        };
+        assert!(process_names("custom-1", Some(&empty_exe)).is_empty());
+    }
+
+    #[test]
+    fn game_exe_resolves_for_builtin_and_custom() {
+        let mut store = Store::default();
+        store
+            .exes
+            .insert(FORTNITE_ID.to_string(), "C:\\Game\\Fortnite.exe".into());
+        assert_eq!(
+            game_exe(FORTNITE_ID, None, &store),
+            "C:\\Game\\Fortnite.exe"
+        );
+        let custom = CustomGame {
+            id: "custom-1".into(),
+            name: "Game".into(),
+            path: String::new(),
+            exe: "C:\\Game\\game.exe".into(),
+        };
+        assert_eq!(game_exe("custom-1", Some(&custom), &store), "C:\\Game\\game.exe");
+        assert!(game_exe("custom-2", None, &store).is_empty());
     }
 
     /// Проверка применения и отката на временной папке с копиями реальных

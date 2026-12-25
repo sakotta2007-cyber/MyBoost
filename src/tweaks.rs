@@ -81,7 +81,45 @@ impl Tweak {
             Some(true) => "Отключено",
             Some(false) if self.positive => "Отключено",
             Some(false) => "Включено",
-            None => "Недоступно",
+            None => self.unavailable_text(),
+        }
+    }
+
+    /// Короткая подпись вместо «Недоступно», когда в системе нет объектов твика.
+    pub fn unavailable_text(&self) -> &'static str {
+        match self.title {
+            "Отключить телеметрию Microsoft Office" => "Office не найден",
+            "Отключить телеметрию NVIDIA" => "NVIDIA не найдена",
+            "Отключить фоновое обновление синтеза речи" => "Задача не найдена",
+            "Отключить службу сбора журнала событий (Wecsvc)" => "Служба не найдена",
+            "Классическое меню загрузки по F8" => "F8 не поддерживается",
+            _ if self.primary_cat() == "Задачи" => "Задач нет в системе",
+            _ => "Нет в системе",
+        }
+    }
+
+    /// Подробное пояснение для подписи недоступного твика (во всплывающей подсказке).
+    pub fn unavailable_hint(&self) -> &'static str {
+        match self.title {
+            "Отключить телеметрию Microsoft Office" => {
+                "Microsoft Office или его задачи телеметрии не найдены в системе — отключать нечего."
+            }
+            "Отключить телеметрию NVIDIA" => {
+                "Служба NvTelemetryContainer и задачи NVIDIA не найдены — вероятно, драйверы NVIDIA не установлены. Отключать нечего."
+            }
+            "Отключить фоновое обновление синтеза речи" => {
+                "Задача планировщика SpeechModelDownloadTask не найдена в системе — отключать нечего."
+            }
+            "Отключить службу сбора журнала событий (Wecsvc)" => {
+                "Служба Wecsvc не найдена в системе — отключать нечего."
+            }
+            "Классическое меню загрузки по F8" => {
+                "Текущий загрузчик не поддерживает параметр bootmenupolicy (F8-меню)."
+            }
+            _ if self.primary_cat() == "Задачи" => {
+                "Ни одной задачи из этого набора нет в системе — отключать нечего."
+            }
+            _ => "В системе не найдено то, чем управляет этот твик — менять нечего.",
         }
     }
 }
@@ -263,7 +301,7 @@ pub static TWEAKS: &[Tweak] = &[
         title: "Акселерация мыши",
         desc: "Убирает программное ускорение курсора: указатель движется строго пропорционально руке.",
         detail: "По умолчанию Windows добавляет к перемещению мыши ускорение: чем резче движение, тем больший путь проходит курсор. Для обычной работы это удобно, но в прицеливании добавляет непредсказуемость. Твик обнуляет скорость и пороги ускорения, поэтому положение указателя меняется линейно. Настройка применяется сразу, перезапуск или повторный вход в систему не нужны.",
-        cats: &["Базовое"],
+        cats: &["Разное"],
         note: "",
         warn: false,
         positive: false,
@@ -387,8 +425,8 @@ pub static TWEAKS: &[Tweak] = &[
     },
     Tweak {
         title: "Драйвера диагностики",
-        desc: "Отключает службы, которые собирают диагностику, журналы производительности и отчёты об ошибках.",
-        detail: "В состав Windows входят службы диагностики и отчётности: они ведут журналы, собирают сведения о производительности и формируют отчёты об ошибках. Некоторые из них периодически запускаются в фоне и расходуют ресурсы. Твик переводит доступные службы диагностики в отключённое состояние. Службы, отсутствующие в вашей сборке, просто пропускаются.",
+        desc: "Отключает службы диагностики производительности: DPS, WdiServiceHost и WdiSystemHost.",
+        detail: "Службы DPS (Diagnostic Policy Service), WdiServiceHost и WdiSystemHost собирают сведения о производительности и диагностике системы, периодически запускаются в фоне и расходуют ресурсы. Твик переводит доступные из них в отключённое состояние. Службы телеметрии (DiagTrack, dmwappushservice) относятся к твику «Службы телеметрии», а служба отчётов об ошибках WerSvc — к твику «Отчет об ошибках Windows (WER)». Отсутствующие в системе службы пропускаются.",
         cats: &["Базовое"],
         note: "",
         warn: true,
@@ -706,7 +744,7 @@ pub static TWEAKS: &[Tweak] = &[
         title: "Отслеживание недавно открытых документов",
         desc: "Отключает учёт недавно открытых файлов для меню «Пуск» и списка быстрого доступа.",
         detail: "Windows запоминает последние документы, чтобы показывать их в меню «Пуск» и Проводнике. Твик выставляет Start_TrackDocs = 0: новые открытые файлы перестают добавляться в историю, а профиль пользователя не разрастается лишними записями. Уже существующий список недавних документов не очищается.",
-        cats: &["Кастомизация"],
+        cats: &["Приватность"],
         note: "",
         warn: false,
         positive: false,
@@ -782,7 +820,7 @@ pub static TWEAKS: &[Tweak] = &[
         title: "Сбор текстовых сообщений и рукописного ввода",
         desc: "Запрещает Windows собирать набранный текст, рукописные данные и контакты для персонализации ввода.",
         detail: "Твик включает политики ограничения сбора рукописного и текстового ввода, запрещает отправку отчётов об ошибках рукописного ввода и передачу данных рукописного ввода, отключает персонализацию ввода и сбор контактов. Настройки записываются и для пользователя, и для компьютера. Каталог InputPersonalization перестаёт расти; на планшетах это может освободить до пары сотен мегабайт.",
-        cats: &["Кастомизация"],
+        cats: &["Приватность"],
         note: "",
         warn: false,
         positive: false,
@@ -796,7 +834,7 @@ pub static TWEAKS: &[Tweak] = &[
         title: "Обратная связь при вводе",
         desc: "Прекращает отправку телеметрии при наборе текста.",
         detail: "Служба ввода TIPC собирает статистику набора и отправляет её в Microsoft. Твик выставляет Enabled = 0 в ветках реестра для пользователя и системы, отключая эту телеметрию. На работу раскладки, клавиатуры и рукописного ввода это не влияет.",
-        cats: &["Кастомизация"],
+        cats: &["Приватность"],
         note: "",
         warn: false,
         positive: false,
@@ -810,7 +848,7 @@ pub static TWEAKS: &[Tweak] = &[
         title: "Запись действий",
         desc: "Отключает средство записи действий пользователя для формирования отчётов.",
         detail: "Пошаговая запись действий (Steps Recorder, UAR) используется для диагностики и отчётов в службу поддержки. Политика DisableUAR запрещает запуск этого инструмента. Сама программа psr.exe не удаляется, службы не отключаются, а уже созданные отчёты остаются на месте.",
-        cats: &["Кастомизация"],
+        cats: &["Приватность"],
         note: "",
         warn: false,
         positive: false,
@@ -824,7 +862,7 @@ pub static TWEAKS: &[Tweak] = &[
         title: "Лента активности",
         desc: "Останавливает синхронизацию истории приложений и документов между устройствами.",
         detail: "Лента активности собирает сведения о запущенных программах и открытых файлах и может синхронизировать их между устройствами с одной учётной записью. Твик выставляет EnableActivityFeed = 0: история не собирается и не передаётся, а список недавних элементов в Alt+Tab становится чище.",
-        cats: &["Кастомизация"],
+        cats: &["Приватность"],
         note: "",
         warn: false,
         positive: false,
@@ -838,7 +876,7 @@ pub static TWEAKS: &[Tweak] = &[
         title: "Доступ сайтов к списку языков",
         desc: "Запрещает веб-сайтам читать список предпочитаемых языков Windows.",
         detail: "Браузеры передают сайтам заголовок Accept-Language, и по нему можно определить регион и языковые предпочтения пользователя. Твик включает HttpAcceptLanguageOptOut: сайты перестают получать список языков системы, что немного повышает анонимность. На отображение самих сайтов и работу браузера это не влияет.",
-        cats: &["Кастомизация"],
+        cats: &["Приватность"],
         note: "",
         warn: false,
         positive: false,
@@ -937,8 +975,8 @@ pub static TWEAKS: &[Tweak] = &[
     },
     Tweak {
         title: "Inventory Collector",
-        desc: "Запрещает сбор аппаратной и программной инвентаризации и связанные задачи.",
-        detail: "Твик включает политику DisableInventory и отключает задачи планировщика Device Information\\Device и Device User, которые собирают сведения об устройствах и установленном ПО. Меньше служебных записей в системных каталогах и меньше фоновой активности; сторонние программы-обновляторы драйверов при этом продолжат работать по-своему.",
+        desc: "Запрещает сбор аппаратной и программной инвентаризации и связанную задачу.",
+        detail: "Твик включает политику DisableInventory и отключает задачу планировщика Device Information\\Device User, которая собирает сведения об устройствах и установленном ПО. Задача Device Information\\Device относится к твику «Телеметрия веб-камеры». Меньше служебных записей в системных каталогах и меньше фоновой активности; сторонние программы-обновляторы драйверов при этом продолжат работать по-своему.",
         cats: &["Приватность"],
         note: "",
         warn: false,
@@ -1036,7 +1074,7 @@ pub static TWEAKS: &[Tweak] = &[
     Tweak {
         title: "Задачи CEIP",
         desc: "Отключает набор задач планировщика, обслуживающих программу улучшения качества Windows.",
-        detail: "Твик переводит в отключённое состояние задачи Autochk\\Proxy, Consolidator, KernelCeipTask и UsbCeip из раздела Customer Experience Improvement Program. Они запускаются в фоне для сбора и отправки статистики CEIP. Отсутствующие в системе задачи пропускаются.",
+        detail: "Твик переводит в отключённое состояние задачи Consolidator, KernelCeipTask и UsbCeip из раздела Customer Experience Improvement Program. Они запускаются в фоне для сбора и отправки статистики CEIP. Задача Autochk\\Proxy относится к твику «Авто-определение прокси». Отсутствующие в системе задачи пропускаются.",
         cats: &["Приватность"],
         note: "",
         warn: false,
@@ -1709,7 +1747,7 @@ pub static TWEAKS: &[Tweak] = &[
     Tweak {
         title: "Задачи для диагностики",
         desc: "Большой пул диагностических задач проверяет файловую систему, память и хранилище, планируя автоматический ремонт.",
-        detail: "Отключает 14 задач диагностики и обслуживания: Chkdsk\\ProactiveScan, Diagnosis\\RecommendedTroubleshootingScanner, Diagnosis\\Scheduled, DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector и DiskDiagnosticResolver, DiskFootprint\\Diagnostics, DiskFootprint\\StorageSense, MemoryDiagnostic\\RunFullMemoryDiagnostic, MemoryDiagnostic\\ProcessMemoryDiagnosticEvents, Power Efficiency Diagnostics\\AnalyzeSystem, BrokerInfrastructure\\BgTaskRegistrationMaintenanceTask, ApplicationData\\appuriverifierdaily, ApplicationData\\appuriverifierinstall и WindowsColorSystem\\Calibration Loader. Они проверяют диски и память, собирают диагностические данные, запускают обслуживание и калибровку цветов. Отключение уменьшает фоновую активность и избавляет от внезапных проверок, но автоматическая диагностика проблем выполняться не будет. Отсутствующие в системе задачи пропускаются.",
+        detail: "Отключает 15 задач диагностики и обслуживания: Chkdsk\\ProactiveScan, Diagnosis\\RecommendedTroubleshootingScanner, Diagnosis\\Scheduled, DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector и DiskDiagnosticResolver, DiskFootprint\\Diagnostics, DiskFootprint\\StorageSense, MemoryDiagnostic\\RunFullMemoryDiagnostic, MemoryDiagnostic\\ProcessMemoryDiagnosticEvents, MemoryDiagnostic\\CorruptionDetector, MemoryDiagnostic\\DecompressionFailureDetector, BrokerInfrastructure\\BgTaskRegistrationMaintenanceTask, ApplicationData\\appuriverifierdaily, ApplicationData\\appuriverifierinstall и WindowsColorSystem\\Calibration Loader. Они проверяют диски и память, собирают диагностические данные, запускают обслуживание и калибровку цветов. Задача Power Efficiency Diagnostics\\AnalyzeSystem относится к твику «Задачи для анализа». Отключение уменьшает фоновую активность и избавляет от внезапных проверок, но автоматическая диагностика проблем выполняться не будет. Отсутствующие в системе задачи пропускаются.",
         cats: &["Задачи"],
         note: "",
         warn: false,
@@ -1761,6 +1799,456 @@ pub static TWEAKS: &[Tweak] = &[
         needs_reboot: false,
         read: read_tasks_hdd,
         apply: apply_tasks_hdd,
+    },
+
+    // ============================================================
+    //  Конфиденциальность (перенесено из Win 10 Tweaker)
+    // ============================================================
+    Tweak {
+        title: "Отключить рекламный идентификатор и рекламу",
+        desc: "Убирает рекламный ID Windows и отключает рекламные рекомендации в меню Пуск, параметрах и уведомлениях.",
+        detail: "Windows присваивает профилю рекламный идентификатор и использует его для подбора рекламы и рекомендаций. Твик обнуляет AdvertisingInfo\\Enabled, включает политику DisabledByGroupPolicy и выключает подписанные рекламные блоки ContentDeliveryManager. Обратное действие возвращает идентификатор и стандартное поведение рекомендаций.",
+        cats: &["Приватность"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::BROADCAST,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_ad_id,
+        apply: crate::tweaks_extra::apply_w10t_ad_id,
+    },
+    Tweak {
+        title: "Отключить телеметрию NVIDIA",
+        desc: "Останавливает и отключает службу NvTelemetryContainer, а также задачи NvTmRep/NvTmMon/NvTmRepOnLogon.",
+        detail: "Драйверы NVIDIA устанавливают службу телеметрии и несколько задач планировщика, которые собирают статистику использования. Твик переводит службу NvTelemetryContainer в отключённое состояние и выключает её задачи. Если компоненты NVIDIA не установлены, твик будет недоступен. GeForce Experience может перестать работать корректно.",
+        cats: &["Приватность"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::GRAPHICS_CARD,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_nv_telemetry,
+        apply: crate::tweaks_extra::apply_w10t_nv_telemetry,
+    },
+    Tweak {
+        title: "Отключить эксперименты Microsoft",
+        desc: "Запрещает Windows проводить экспериментальные изменения и A/B-тесты на компьютере.",
+        detail: "В PolicyManager есть параметр AllowExperimentation: при значении 1 Microsoft может удалённо включать экспериментальные функции и менять поведение системы. Твик записывает AllowExperimentation=0 в HKLM\\SOFTWARE\\Microsoft\\PolicyManager\\current\\device\\System. Возврат удаляет значение.",
+        cats: &["Приватность"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::SPARKLE,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_experiments,
+        apply: crate::tweaks_extra::apply_w10t_experiments,
+    },
+    Tweak {
+        title: "Отключить фоновое обновление синтеза речи",
+        desc: "Отключает задачу SpeechModelDownloadTask, которая в фоне скачивает обновления моделей синтеза речи.",
+        detail: "Задача \\Microsoft\\Windows\\Speech\\SpeechModelDownloadTask периодически загружает новые голосовые модели без ведома пользователя. Твик отключает её через планировщик заданий. Если задача отсутствует в системе, твик будет недоступен.",
+        cats: &["Приватность"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::CHAT_CIRCLE_DOTS,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_speech_task,
+        apply: crate::tweaks_extra::apply_w10t_speech_task,
+    },
+    Tweak {
+        title: "Отключить телеметрию Microsoft Office",
+        desc: "Выключает задачи планировщика, которые собирают и отправляют телеметрию Office.",
+        detail: "Office устанавливает задачи OfficeTelemetryAgentLogOn/AgentFallBack, Office ClickToRun Service Monitor и Office 15 Subscription Heartbeat. Твик отключает все найденные задачи из этого набора. Если Office не установлен, твик будет недоступен.",
+        cats: &["Приватность"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::FILE_TEXT,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_office_telemetry,
+        apply: crate::tweaks_extra::apply_w10t_office_telemetry,
+    },
+    Tweak {
+        title: "Отключить службу сбора журнала событий (Wecsvc)",
+        desc: "Останавливает и отключает службу Windows Event Collector, собирающую данные журнала событий.",
+        detail: "Служба Wecsvc отвечает за сбор и пересылку событий журнала Windows. Твик переводит её в отключённое состояние (Start=4) и останавливает. При выключении возвращает ручной запуск (Start=3). Служба нужна только при централизованном сборе событий.",
+        cats: &["Приватность"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::NOTEBOOK,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_wecsvc,
+        apply: crate::tweaks_extra::apply_w10t_wecsvc,
+    },
+
+    // ============================================================
+    //  Контекстное меню (перенесено из Win 10 Tweaker)
+    // ============================================================
+    Tweak {
+        title: "Стать владельцем и получить полный доступ",
+        desc: "Добавляет в контекстное меню файлов и папок пункт для получения прав владельца и полного доступа.",
+        detail: "Пункт запускает takeown и icacls от имени администратора с запросом UAC: объект становится доступен группе «Администраторы». Это удобно, когда система не даёт изменить или удалить файл. ВНИМАНИЕ: команда рекурсивно меняет владельца и права — применяйте только к тем объектам, с которыми действительно нужно работать.",
+        cats: &["Кастомизация"],
+        note: "Опасно: меняет владельца и права доступа к файлам.",
+        warn: true,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::CERTIFICATE,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_take_ownership,
+        apply: crate::tweaks_extra::apply_w10t_take_ownership,
+    },
+    Tweak {
+        title: "Открыть командную строку в папке",
+        desc: "Добавляет пункт «Открыть командную строку» в меню папок и фона папок.",
+        detail: "В контекстном меню папок появляется команда, открывающая cmd.exe с переходом в текущую папку (pushd). Работает для обычного клика по папке и по свободному месту внутри папки.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::TERMINAL_WINDOW,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_cmd_here,
+        apply: crate::tweaks_extra::apply_w10t_cmd_here,
+    },
+    Tweak {
+        title: "Получить SHA-256 в контекстном меню",
+        desc: "Добавляет в меню файлов пункт, который считает SHA-256 и копирует хеш в буфер обмена.",
+        detail: "Пункт запускает PowerShell без окна: Get-FileHash -Algorithm SHA256 для выбранного файла, результат копируется в буфер обмена. В отличие от Win 10 Tweaker здесь один алгоритм SHA-256, а не подменю из MD5/SHA1/SHA256/SHA384/SHA512 — этого достаточно для проверки контрольной суммы.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::FILE_MAGNIFYING_GLASS,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_hash_verb,
+        apply: crate::tweaks_extra::apply_w10t_hash_verb,
+    },
+    Tweak {
+        title: "Копировать изображение в буфер обмена",
+        desc: "Добавляет в контекстное меню изображений пункт, копирующий в буфер само изображение, а не файл.",
+        detail: "Пункт (только для типов изображений, которые Windows распознаёт как image) запускает PowerShell: загружает картинку через System.Drawing и помещает её в буфер обмена. Удобно для вставки в редакторы и чаты без открытия файла.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::IMAGE,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_copy_image,
+        apply: crate::tweaks_extra::apply_w10t_copy_image,
+    },
+    Tweak {
+        title: "Открывать .nfo в Блокноте",
+        desc: "Назначает файлам .nfo открытие в Блокноте в текущем профиле пользователя.",
+        detail: "Windows считает .nfo системным файлом и открывает его не тем редактором. Твик создаёт пользовательское сопоставление HKCU\\Software\\Classes\\.nfo = txtfile, поэтому .nfo открывается Блокнотом. Настройка действует только для текущего пользователя и легко откатывается.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::NOTEBOOK,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_nfo_notepad,
+        apply: crate::tweaks_extra::apply_w10t_nfo_notepad,
+    },
+
+    // ============================================================
+    //  Интерфейс (перенесено из Win 10 Tweaker)
+    // ============================================================
+    Tweak {
+        title: "Показывать расширения файлов",
+        desc: "Отключает скрытие расширений в Проводнике: файлы снова показывают .exe, .txt и другие окончания.",
+        detail: "По умолчанию Проводник скрывает расширения известных типов, из-за чего легко перепутать документ и исполняемый файл. Твик устанавливает HideFileExt=0 в HKCU\\...\\Explorer\\Advanced. Чтобы изменения сразу появились в уже открытых окнах, перезапустите Проводник или войдите заново.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::FILES,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_show_ext,
+        apply: crate::tweaks_extra::apply_w10t_show_ext,
+    },
+    Tweak {
+        title: "Открывать «Этот компьютер» по Win+E",
+        desc: "Заставляет сочетание Win+E открывать «Этот компьютер», а не «Быстрый доступ».",
+        detail: "Параметр LaunchTo=1 в HKCU\\...\\Explorer\\Advanced меняет стартовую папку Проводника для Win+E. Выключение удаляет значение и возвращает стандартное поведение Windows.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::FOLDER_OPEN,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_launch_to,
+        apply: crate::tweaks_extra::apply_w10t_launch_to,
+    },
+    Tweak {
+        title: "Показывать скрытые системные файлы",
+        desc: "Включает отображение скрытых системных файлов и папок в Проводнике.",
+        detail: "Устанавливает ShowSuperHidden=1 в HKCU\\...\\Explorer\\Advanced. Системные файлы вроде desktop.ini и папки с атрибутом «системный» становятся видимыми. Это аналог пункта контекстного меню Win 10 Tweaker «Показать/Скрыть системные папки», но в виде обычного переключателя.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::EYE_SLASH,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_super_hidden,
+        apply: crate::tweaks_extra::apply_w10t_super_hidden,
+    },
+    Tweak {
+        title: "Ярлыки без стрелок",
+        desc: "Убирает стрелку-оверлей с ярлыков на рабочем столе и в Проводнике.",
+        detail: "Твик прописывает в Shell Icons значение 29 с пустой иконкой shell32.dll,-50. Для применения перезапустите Проводник или выйдите из системы: кэш иконок обновляется при новом входе.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::LINK,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_no_shortcut_arrow,
+        apply: crate::tweaks_extra::apply_w10t_no_shortcut_arrow,
+    },
+    Tweak {
+        title: "Названия ярлыков без приставки «Ярлык для»",
+        desc: "Убирает автоматическую приставку «Ярлык для» и суффикс «– Ярлык» у новых ярлыков.",
+        detail: "Твик задаёт шаблон имени ShortcutNameTemplate=%s.lnk в HKCU\\...\\Explorer\\NamingTemplates. Новые ярлыки получают имя исходного файла без лишних слов; уже созданные ярлыки не переименовываются.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::NOTE_PENCIL,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_shortcut_suffix,
+        apply: crate::tweaks_extra::apply_w10t_shortcut_suffix,
+    },
+    Tweak {
+        title: "Классическое контекстное меню Windows 11",
+        desc: "Возвращает в Windows 11 полное классическое контекстное меню вместо сокращённого.",
+        detail: "Создаётся ключ CLSID {86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32 в HKCU\\Software\\Classes, который отключает новое сокращённое меню Windows 11. На Windows 10 твик не даёт видимого эффекта. Для вступления в силу перезапустите Проводник.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::WINDOWS_LOGO,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_win11_context_menu,
+        apply: crate::tweaks_extra::apply_w10t_win11_context_menu,
+    },
+    Tweak {
+        title: "Ускорить появление превью на панели задач",
+        desc: "Уменьшает задержку перед показом миниатюр окон при наведении на панель задач.",
+        detail: "Параметр ExtendedUIHoverTime=50 (мс) ускоряет появление превью. Выключение удаляет значение, возвращая стандартную задержку Windows (около 400 мс).",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::LIGHTNING,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_taskbar_preview,
+        apply: crate::tweaks_extra::apply_w10t_taskbar_preview,
+    },
+    Tweak {
+        title: "Ускорить мерцание курсора",
+        desc: "Увеличивает частоту мигания текстового курсора в полях ввода.",
+        detail: "CursorBlinkRate=200 (мс) в HKCU\\Control Panel\\Desktop ускоряет мерцание курсора. Выключение удаляет значение и возвращает стандартные 530 мс. Изменение подхватывается после повторного входа в систему или перезапуска приложений.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::CURSOR,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_cursor_blink,
+        apply: crate::tweaks_extra::apply_w10t_cursor_blink,
+    },
+    Tweak {
+        title: "Тонкий скроллбар",
+        desc: "Делает полосы прокрутки в окнах тоньше примерно на 17%.",
+        detail: "Параметры ScrollWidth и ScrollHeight в WindowMetrics меняются со стандартных -255 на -212. При выключении значения удаляются и возвращается стандартная ширина. Изменения видны после перезапуска приложений или повторного входа.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::MONITOR,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_thin_scrollbar,
+        apply: crate::tweaks_extra::apply_w10t_thin_scrollbar,
+    },
+
+    // ============================================================
+    //  Система (перенесено из Win 10 Tweaker)
+    // ============================================================
+    Tweak {
+        title: "Отключить UAC (Контроль учётных записей)",
+        desc: "Полностью отключает запросы UAC и уведомления контроля учётных записей.",
+        detail: "Твик выключает EnableLUA, ConsentPromptBehaviorAdmin и PromptOnSecureDesktop. После перезагрузки Windows перестанет показывать запросы прав администратора и значки щита. ВНИМАНИЕ: это серьёзно снижает защиту системы — любая программа сможет повышать права без подтверждения. Включайте только осознанно.",
+        cats: &["Безопасность"],
+        note: "Опасно: отключает контроль учётных записей. Требуется перезагрузка.",
+        warn: true,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::SHIELD_WARNING,
+        needs_reboot: true,
+        read: crate::tweaks_extra::read_w10t_uac,
+        apply: crate::tweaks_extra::apply_w10t_uac,
+    },
+    Tweak {
+        title: "Отключить SmartScreen",
+        desc: "Отключает фильтр SmartScreen для приложений и проверку веб-содержимого.",
+        detail: "Твик выключает SmartScreenEnabled в Explorer, политику EnableSmartScreen и проверку веб-контента в AppHost. Windows перестанет предупреждать о запуске неизвестных программ и опасных сайтах. ВНИМАНИЕ: снижает защиту от вредоносных файлов и фишинга.",
+        cats: &["Безопасность"],
+        note: "Опасно: отключает проверку SmartScreen.",
+        warn: true,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::SHIELD_SLASH,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_smartscreen,
+        apply: crate::tweaks_extra::apply_w10t_smartscreen,
+    },
+    Tweak {
+        title: "Отключить Cortana",
+        desc: "Запрещает Cortana и отключает её поиск в текущем профиле.",
+        detail: "Устанавливается политика AllowCortana=0 и CortanaEnabled=0. Cortana перестаёт запускаться и отвечать на запросы; поиск Windows продолжает работать без ассистента. При выключении оба значения удаляются.",
+        cats: &["Приватность"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::MAGNIFYING_GLASS,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_cortana,
+        apply: crate::tweaks_extra::apply_w10t_cortana,
+    },
+    Tweak {
+        title: "Запретить автозапуск съёмных носителей",
+        desc: "Полностью отключает автозапуск (AutoRun) для всех типов дисков и флешек.",
+        detail: "NoDriveTypeAutoRun=0xFF запрещает Windows автоматически открывать и запускать содержимое съёмных носителей. Это защищает от вредоносных autorun-файлов. При выключении возвращается стандартное значение 0x91.",
+        cats: &["Безопасность"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::PLUGS_CONNECTED,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_no_autorun,
+        apply: crate::tweaks_extra::apply_w10t_no_autorun,
+    },
+    Tweak {
+        title: "Переключение раскладки по Ctrl+Shift",
+        desc: "Меняет стандартное сочетание смены языка с Alt+Shift на Ctrl+Shift.",
+        detail: "В HKCU\\Keyboard Layout\\Toggle записываются значения Hotkey, Language Hotkey и Layout Hotkey = 2 (Ctrl+Shift). Выключение удаляет значения и возвращает системные настройки по умолчанию.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::KEYBOARD,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_ctrl_shift,
+        apply: crate::tweaks_extra::apply_w10t_ctrl_shift,
+    },
+    Tweak {
+        title: "Отключить зарезервированное хранилище",
+        desc: "Запрещает Windows резервировать несколько гигабайт диска под обновления и временные файлы.",
+        detail: "Параметр ShippedWithReserves=0 в ReserveManager отключает зарезервированное хранилище. Место на системном диске освобождается, но обновлениям может потребоваться больше свободного места. Изменение вступает в силу после перезагрузки.",
+        cats: &["Базовое"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::DATABASE,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_reserved_storage,
+        apply: crate::tweaks_extra::apply_w10t_reserved_storage,
+    },
+    Tweak {
+        title: "Отключить файл гибернации",
+        desc: "Отключает гибернацию и удаляет файл hiberfil.sys, освобождая место на системном диске.",
+        detail: "Выполняется команда powercfg /h off: гибернация и быстрый запуск перестают работать, файл hiberfil.sys удаляется. Включение возвращает гибернацию командой powercfg /h on. На ноутбуках отключать гибернацию стоит с осторожностью.",
+        cats: &["Разное"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::POWER,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_hibernation,
+        apply: crate::tweaks_extra::apply_w10t_hibernation,
+    },
+    Tweak {
+        title: "Включать NumLock при загрузке",
+        desc: "Автоматически включает NumLock при входе в Windows.",
+        detail: "InitialKeyboardIndicators=2 в HKCU\\Control Panel\\Keyboard включает цифровой блок при загрузке. Выключение записывает 0. На некоторых системах с быстрым запуском настройка применяется после полной перезагрузки.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::KEYBOARD,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_numlock,
+        apply: crate::tweaks_extra::apply_w10t_numlock,
+    },
+    Tweak {
+        title: "Отключить центр уведомлений",
+        desc: "Полностью отключает всплывающие уведомления и центр уведомлений Windows.",
+        detail: "ToastEnabled=0 в PushNotifications запрещает показ любых тостовых уведомлений. Настройка обратима: выключение возвращает значение 1.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::BELL_RINGING,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_notification_center,
+        apply: crate::tweaks_extra::apply_w10t_notification_center,
+    },
+    Tweak {
+        title: "Отключить предложение завершить настройку",
+        desc: "Убирает навязчивое предложение «Завершить настройку» после обновлений и перезагрузок.",
+        detail: "ScoobeSystemSettingEnabled=0 в UserProfileEngagement отключает напоминания о завершении настройки Windows. Возврат записывает 1.",
+        cats: &["Кастомизация"],
+        note: "",
+        warn: false,
+        positive: false,
+        kind: TweakKind::Toggle,
+        icon: regular::CHECK_CIRCLE,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_scoobe,
+        apply: crate::tweaks_extra::apply_w10t_scoobe,
+    },
+    Tweak {
+        title: "Классическое меню загрузки по F8",
+        desc: "Возвращает возможность вызывать меню дополнительных вариантов загрузки клавишей F8.",
+        detail: "Команда bcdedit /set {current} bootmenupolicy legacy включает классическое меню загрузки с F8; standard возвращает меню Windows 10/11. ВНИМАНИЕ: изменение затрагивает конфигурацию загрузки BCD — применяйте, только если понимаете последствия.",
+        cats: &["Разное"],
+        note: "Опасно: изменяет конфигурацию загрузчика BCD.",
+        warn: true,
+        positive: true,
+        kind: TweakKind::Toggle,
+        icon: regular::GAUGE,
+        needs_reboot: false,
+        read: crate::tweaks_extra::read_w10t_f8_boot,
+        apply: crate::tweaks_extra::apply_w10t_f8_boot,
     },
 ];
 
@@ -1851,7 +2339,7 @@ fn specs_match(on: bool, specs: &[ValSpec]) -> bool {
 // ============================================================
 
 /// Все существующие задачи из списка отключены. `None` — ни одной задачи нет.
-fn all_tasks_disabled(paths: &[&str]) -> Option<bool> {
+pub(crate) fn all_tasks_disabled(paths: &[&str]) -> Option<bool> {
     let mut found = false;
     for p in paths {
         if let Some(disabled) = sys::task_disabled(p) {
@@ -1870,7 +2358,7 @@ fn all_tasks_disabled(paths: &[&str]) -> Option<bool> {
 /// имени администратора («Отказано в доступе»). Если остальные задачи набора
 /// успешно переведены в целевое состояние, такие задачи пропускаются; ошибка
 /// возвращается только когда цель не достигнута.
-fn set_tasks_disabled(paths: &[&str], disabled: bool) -> Result<(), String> {
+pub(crate) fn set_tasks_disabled(paths: &[&str], disabled: bool) -> Result<(), String> {
     let existing: Vec<&str> = paths
         .iter()
         .copied()
@@ -1943,13 +2431,13 @@ fn services_all_disabled(services: &[(&str, u32)]) -> Option<bool> {
 //  Общие помощники для служб
 // ============================================================
 
-fn svc_key(name: &str) -> String {
+pub(crate) fn svc_key(name: &str) -> String {
     format!("SYSTEM\\CurrentControlSet\\Services\\{}", name)
 }
 
 /// Тип запуска службы из реестра (2 — авто, 3 — вручную, 4 — отключена).
 /// `None` — службы нет в системе (например, DiagTrack вырезан сборкой).
-fn svc_start(name: &str) -> Option<u32> {
+pub(crate) fn svc_start(name: &str) -> Option<u32> {
     sys::reg_get_u32(Hive::Hklm, &svc_key(name), "Start")
 }
 
@@ -2253,15 +2741,13 @@ fn apply_sysmain(on: bool) -> Result<(), String> {
 //  10. Драйвера диагностики
 // ============================================================
 
-/// Диагностические службы и их тип запуска по умолчанию (для отката).
-/// Отсутствующие в системе службы (например, вырезанный DiagTrack) пропускаются.
+/// Диагностические службы производительности и их тип запуска по умолчанию (для отката).
+/// DiagTrack и dmwappushservice принадлежат «Службам телеметрии», WerSvc — твику WER.
+/// Отсутствующие в системе службы пропускаются.
 const DIAG_SERVICES: &[(&str, &str)] = &[
-    ("DiagTrack", "auto"),
-    ("dmwappushservice", "demand"),
     ("DPS", "auto"),
     ("WdiServiceHost", "demand"),
     ("WdiSystemHost", "demand"),
-    ("WerSvc", "demand"),
 ];
 
 fn read_diagnostics() -> Option<bool> {
@@ -2575,8 +3061,16 @@ const DIAG_EVENT_CHANNELS: &[&str] = &[
     "Microsoft-Windows-UserModePowerService/Diagnostic",
 ];
 
-/// Включён ли канал журнала событий (`wevtutil gl`). `None` — канала нет.
+/// Включён ли канал журнала событий. `None` — канала нет.
+/// Быстрый путь — параметр `Enabled` в реестре каналов WINEVT; `wevtutil gl` — резерв.
 fn event_channel_enabled(channel: &str) -> Option<bool> {
+    let key = format!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\{}",
+        channel
+    );
+    if let Some(enabled) = sys::reg_get_u32(Hive::Hklm, &key, "Enabled") {
+        return Some(enabled != 0);
+    }
     let (_, out) = sys::run_hidden("wevtutil.exe", &["gl", channel]).ok()?;
     for line in out.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
@@ -2881,6 +3375,34 @@ fn apply_hide_most_used(on: bool) -> Result<(), String> {
 //  Кастомизация: контекстное меню рабочего стола
 // ============================================================
 
+/// Корневой пункт «MyBoost» в меню рабочего стола. Внутри — одно подменю
+/// с пунктами Dual Boot, Очистить мусор, Схема питания и Очистить кэш ОЗУ.
+const CTX_MENU_KEY: &str = "MyBoost";
+const CTX_MENU_TITLE: &str = "MyBoost";
+const CTX_ITEM_DUALBOOT: &str = "0_DualBoot";
+const CTX_ITEM_TEMP: &str = "1_TempClean";
+const CTX_ITEM_POWER: &str = "2_Power";
+const CTX_ITEM_RAM: &str = "3_RamClean";
+
+/// Старые отдельные пункты верхнего уровня (до объединения в подменю MyBoost).
+const CTX_LEGACY_KEYS: &[&str] = &[
+    "MyBoostDualBoot",
+    "MyBoostPower",
+    "MyBoostRamClean",
+    "MyBoostTempClean",
+];
+
+const CTX_ICON_MYBOOST: &[u8] = include_bytes!("../assets/myboost.ico");
+
+/// Иконка из системного файла Windows (как в пунктах BoosterX:
+/// msconfig.exe, cleanmgr.exe, powercfg.cpl, Taskmgr.exe).
+fn ctx_sys_icon(file: &str) -> String {
+    let win = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("windir"))
+        .unwrap_or_else(|_| "C:\\Windows".to_string());
+    format!("{}\\System32\\{},0", win, file)
+}
+
 fn ctx_exe() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
@@ -2899,112 +3421,232 @@ fn ctx_remove(name: &str) -> Result<(), String> {
     sys::reg_delete_key_all(Hive::Hkcu, &ctx_key(name))
 }
 
-/// Простой пункт контекстного меню рабочего стола → `MyBoost.exe <arg>`.
-fn ctx_apply_simple(name: &str, label: &str, arg: &str, on: bool) -> Result<(), String> {
-    if !on {
-        return ctx_remove(name);
-    }
-    ctx_remove(name)?;
-    let root = ctx_key(name);
-    let exe = ctx_exe();
-    sys::reg_set_default_str(Hive::Hkcu, &root, label)?;
-    sys::reg_set_str(Hive::Hkcu, &root, "Icon", &exe)?;
-    sys::reg_set_default_str(
-        Hive::Hkcu,
-        &format!("{}\\command", root),
-        &format!("\"{}\" {}", exe, arg),
-    )
+fn ctx_menu_root() -> String {
+    ctx_key(CTX_MENU_KEY)
 }
 
-/// Подпункт подменю `root\shell\<i>`: название и команда.
-fn ctx_sub_item(root: &str, index: usize, label: &str, command: &str) -> Result<(), String> {
-    let key = format!("{}\\shell\\{}", root, index);
-    sys::reg_set_default_str(Hive::Hkcu, &key, label)?;
+fn ctx_item_key(item: &str) -> String {
+    format!("{}\\shell\\{}", ctx_menu_root(), item)
+}
+
+/// Путь к .ico во `%APPDATA%\MyBoost\icons`; при необходимости файл
+/// извлекается из встроенных ресурсов. При ошибке — запасной вариант exe.
+fn ctx_icon_path(file: &str, bytes: &[u8]) -> String {
+    let appdata = std::env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let profile = std::env::var("USERPROFILE").unwrap_or_default();
+            std::path::PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+        });
+    let dir = appdata.join("MyBoost").join("icons");
+    let path = dir.join(file);
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let need_write = std::fs::read(&path)
+            .map(|existing| existing != bytes)
+            .unwrap_or(true);
+        if need_write {
+            let _ = std::fs::write(&path, bytes);
+        }
+        if path.is_file() {
+            return path.display().to_string();
+        }
+    }
+    ctx_exe()
+}
+
+/// Убирает старые отдельные пункты меню верхнего уровня.
+fn ctx_cleanup_legacy() {
+    for name in CTX_LEGACY_KEYS {
+        let _ = ctx_remove(name);
+    }
+}
+
+fn ctx_ensure_menu_root() -> Result<(), String> {
+    let root = ctx_menu_root();
+    sys::reg_set_str(Hive::Hkcu, &root, "MUIVerb", CTX_MENU_TITLE)?;
+    sys::reg_set_str(
+        Hive::Hkcu,
+        &root,
+        "Icon",
+        &ctx_icon_path("myboost.ico", CTX_ICON_MYBOOST),
+    )?;
+    sys::reg_set_str(Hive::Hkcu, &root, "SubCommands", "")
+}
+
+/// Создаёт пункт `shell\<item>` с названием, иконкой и порядком (без команды).
+fn ctx_add_item(item: &str, label: &str, icon: &str, sort_order: u32) -> Result<String, String> {
+    ctx_ensure_menu_root()?;
+    let key = ctx_item_key(item);
+    sys::reg_delete_key_all(Hive::Hkcu, &key)?;
+    sys::reg_set_str(Hive::Hkcu, &key, "MUIVerb", label)?;
+    sys::reg_set_str(Hive::Hkcu, &key, "Icon", icon)?;
+    sys::reg_set_str(Hive::Hkcu, &key, "SortOrder", &sort_order.to_string())?;
+    Ok(key)
+}
+
+/// Простой пункт подменю MyBoost → команда `MyBoost.exe <arg>`.
+fn ctx_add_command(
+    item: &str,
+    label: &str,
+    icon: &str,
+    sort_order: u32,
+    command: &str,
+) -> Result<(), String> {
+    let key = ctx_add_item(item, label, icon, sort_order)?;
     sys::reg_set_default_str(Hive::Hkcu, &format!("{}\\command", key), command)
 }
 
-fn read_ctx_ram() -> Option<bool> {
-    Some(ctx_exists("MyBoostRamClean"))
-}
-
-fn apply_ctx_ram(on: bool) -> Result<(), String> {
-    ctx_apply_simple(
-        "MyBoostRamClean",
-        "Очистить кэш ОЗУ (MyBoost)",
-        "--ctx-ram",
-        on,
-    )
-}
-
-fn read_ctx_temp() -> Option<bool> {
-    Some(ctx_exists("MyBoostTempClean"))
-}
-
-fn apply_ctx_temp(on: bool) -> Result<(), String> {
-    ctx_apply_simple(
-        "MyBoostTempClean",
-        "Очистить временные файлы (MyBoost)",
-        "--ctx-temp",
-        on,
-    )
-}
-
-fn read_ctx_power() -> Option<bool> {
-    Some(ctx_exists("MyBoostPower"))
-}
-
-fn apply_ctx_power(on: bool) -> Result<(), String> {
-    const NAME: &str = "MyBoostPower";
-    if !on {
-        return ctx_remove(NAME);
-    }
-    ctx_remove(NAME)?;
-    let root = ctx_key(NAME);
-    let exe = ctx_exe();
-    sys::reg_set_default_str(Hive::Hkcu, &root, "Схема питания (MyBoost)")?;
-    sys::reg_set_str(Hive::Hkcu, &root, "Icon", &exe)?;
-    sys::reg_set_str(Hive::Hkcu, &root, "SubCommands", "")?;
-    let plans = [
-        ("Высокая производительность", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"),
-        ("Сбалансированная", "381b4222-f694-41f0-9685-ff5bb260df2e"),
-        ("Экономия энергии", "a1841308-3541-4fab-bc81-f71556f20b4a"),
-    ];
-    for (i, (label, guid)) in plans.iter().enumerate() {
-        ctx_sub_item(
-            &root,
-            i,
-            label,
-            &format!("powercfg.exe /setactive {}", guid),
-        )?;
+/// Убирает пункт из подменю; если пунктов не осталось — удаляет и корень.
+fn ctx_remove_item(item: &str) -> Result<(), String> {
+    let key = ctx_item_key(item);
+    sys::reg_delete_key_all(Hive::Hkcu, &key)?;
+    let shell = format!("{}\\shell", ctx_menu_root());
+    if sys::reg_subkey_names(Hive::Hkcu, &shell).is_empty() {
+        sys::reg_delete_key_all(Hive::Hkcu, &ctx_menu_root())?;
     }
     Ok(())
 }
 
+/// Подпункт подменю `root\shell\<i>`: название, иконка и команда.
+fn ctx_sub_item(
+    root: &str,
+    index: usize,
+    label: &str,
+    icon: &str,
+    command: &str,
+) -> Result<(), String> {
+    let key = format!("{}\\shell\\{}", root, index);
+    sys::reg_set_str(Hive::Hkcu, &key, "MUIVerb", label)?;
+    sys::reg_set_str(Hive::Hkcu, &key, "Icon", icon)?;
+    sys::reg_set_default_str(Hive::Hkcu, &format!("{}\\command", key), command)
+}
+
+fn read_ctx_ram() -> Option<bool> {
+    Some(
+        sys::reg_key_exists(Hive::Hkcu, &ctx_item_key(CTX_ITEM_RAM))
+            || ctx_exists("MyBoostRamClean"),
+    )
+}
+
+fn apply_ctx_ram(on: bool) -> Result<(), String> {
+    ctx_cleanup_legacy();
+    if !on {
+        return ctx_remove_item(CTX_ITEM_RAM);
+    }
+    let exe = ctx_exe();
+    ctx_add_command(
+        CTX_ITEM_RAM,
+        "Очистить кэш ОЗУ",
+        &ctx_sys_icon("Taskmgr.exe"),
+        40,
+        &format!("\"{}\" --ctx-ram", exe),
+    )
+}
+
+fn read_ctx_temp() -> Option<bool> {
+    Some(
+        sys::reg_key_exists(Hive::Hkcu, &ctx_item_key(CTX_ITEM_TEMP))
+            || ctx_exists("MyBoostTempClean"),
+    )
+}
+
+fn apply_ctx_temp(on: bool) -> Result<(), String> {
+    ctx_cleanup_legacy();
+    if !on {
+        return ctx_remove_item(CTX_ITEM_TEMP);
+    }
+    let exe = ctx_exe();
+    ctx_add_command(
+        CTX_ITEM_TEMP,
+        "Очистить мусор",
+        &ctx_sys_icon("cleanmgr.exe"),
+        20,
+        &format!("\"{}\" --ctx-temp", exe),
+    )
+}
+
+fn read_ctx_power() -> Option<bool> {
+    Some(
+        sys::reg_key_exists(Hive::Hkcu, &ctx_item_key(CTX_ITEM_POWER))
+            || ctx_exists("MyBoostPower"),
+    )
+}
+
+fn apply_ctx_power(on: bool) -> Result<(), String> {
+    ctx_cleanup_legacy();
+    if !on {
+        return ctx_remove_item(CTX_ITEM_POWER);
+    }
+    let exe = ctx_exe();
+    // Открывает маленькое окно выбора схемы питания (как у BoosterX),
+    // а не вложенное подменю со стандартными схемами.
+    ctx_add_command(
+        CTX_ITEM_POWER,
+        "Схема питания",
+        &ctx_sys_icon("powercfg.cpl"),
+        30,
+        &format!("\"{}\" --ctx-power", exe),
+    )
+}
+
 fn read_ctx_dualboot() -> Option<bool> {
-    Some(ctx_exists("MyBoostDualBoot"))
+    Some(
+        sys::reg_key_exists(Hive::Hkcu, &ctx_item_key(CTX_ITEM_DUALBOOT))
+            || ctx_exists("MyBoostDualBoot"),
+    )
 }
 
 fn apply_ctx_dualboot(on: bool) -> Result<(), String> {
-    const NAME: &str = "MyBoostDualBoot";
+    ctx_cleanup_legacy();
     if !on {
-        return ctx_remove(NAME);
+        return ctx_remove_item(CTX_ITEM_DUALBOOT);
     }
     let entries = sys::bcd_entries();
     if entries.is_empty() {
         return Err("не удалось прочитать список загрузочных записей BCD".into());
     }
-    ctx_remove(NAME)?;
-    let root = ctx_key(NAME);
     let exe = ctx_exe();
-    sys::reg_set_default_str(Hive::Hkcu, &root, "Dual Boot (MyBoost)")?;
-    sys::reg_set_str(Hive::Hkcu, &root, "Icon", &exe)?;
+    let icon = ctx_sys_icon("msconfig.exe");
+    let root = ctx_add_item(CTX_ITEM_DUALBOOT, "Dual Boot", &icon, 10)?;
     sys::reg_set_str(Hive::Hkcu, &root, "SubCommands", "")?;
     for (i, (id, desc)) in entries.iter().enumerate() {
         let label = format!("{} — следующая загрузка", desc);
         let cmd = format!("\"{}\" --ctx-boot {} \"{}\"", exe, id, desc.replace('"', " "));
-        ctx_sub_item(&root, i, &label, &cmd)?;
+        ctx_sub_item(&root, i, &label, &icon, &cmd)?;
     }
     Ok(())
+}
+
+/// Переносит старые отдельные пункты контекстного меню (Dual Boot, схема
+/// питания, очистка ОЗУ/мусора) в единое подменю MyBoost.
+pub fn migrate_legacy_ctx_menu() {
+    let flags = [
+        (
+            ctx_exists("MyBoostDualBoot"),
+            apply_ctx_dualboot as fn(bool) -> Result<(), String>,
+        ),
+        (ctx_exists("MyBoostPower"), apply_ctx_power),
+        (ctx_exists("MyBoostRamClean"), apply_ctx_ram),
+        (ctx_exists("MyBoostTempClean"), apply_ctx_temp),
+    ];
+    let had_legacy = flags.iter().any(|(exists, _)| *exists);
+    if had_legacy {
+        for (exists, apply) in flags {
+            if exists {
+                let _ = apply(true);
+            }
+        }
+        ctx_cleanup_legacy();
+    }
+    // Старый формат «Схема питания» был вложенным подменю со схемами;
+    // теперь это команда --ctx-power, открывающая окно выбора схемы.
+    if sys::reg_key_exists(Hive::Hkcu, &ctx_item_key(CTX_ITEM_POWER)) {
+        let _ = apply_ctx_power(true);
+    }
 }
 
 // ============================================================
@@ -3230,16 +3872,12 @@ const TASK_QUEUE_REPORTING: &[&str] = &[
     "\\Microsoft\\Windows\\Error Reporting\\QueueReporting",
 ];
 const TASK_DEVICE: &[&str] = &["\\Microsoft\\Windows\\Device Information\\Device"];
-const INVENTORY_TASKS: &[&str] = &[
-    "\\Microsoft\\Windows\\Device Information\\Device",
-    "\\Microsoft\\Windows\\Device Information\\Device User",
-];
+const INVENTORY_TASKS: &[&str] = &["\\Microsoft\\Windows\\Device Information\\Device User"];
 const TASK_PROGRAM_DATA: &[&str] =
     &["\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater"];
 const TASK_STARTUP_APP: &[&str] =
     &["\\Microsoft\\Windows\\Application Experience\\StartupAppTask"];
 const TASK_CEIP: &[&str] = &[
-    "\\Microsoft\\Windows\\Autochk\\Proxy",
     "\\Microsoft\\Windows\\Customer Experience Improvement Program\\Consolidator",
     "\\Microsoft\\Windows\\Customer Experience Improvement Program\\UsbCeip",
     "\\Microsoft\\Windows\\Customer Experience Improvement Program\\KernelCeipTask",
@@ -4217,7 +4855,8 @@ const TASKS_DIAGNOSTICS: &[&str] = &[
     "\\Microsoft\\Windows\\DiskFootprint\\StorageSense",
     "\\Microsoft\\Windows\\MemoryDiagnostic\\RunFullMemoryDiagnostic",
     "\\Microsoft\\Windows\\MemoryDiagnostic\\ProcessMemoryDiagnosticEvents",
-    "\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem",
+    "\\Microsoft\\Windows\\MemoryDiagnostic\\CorruptionDetector",
+    "\\Microsoft\\Windows\\MemoryDiagnostic\\DecompressionFailureDetector",
     "\\Microsoft\\Windows\\BrokerInfrastructure\\BgTaskRegistrationMaintenanceTask",
     "\\Microsoft\\Windows\\ApplicationData\\appuriverifierdaily",
     "\\Microsoft\\Windows\\ApplicationData\\appuriverifierinstall",
@@ -4571,25 +5210,37 @@ pub fn apply_boost_tweaks() -> BoostReport {
 mod tests {
     use super::*;
 
-    /// Категория «Базовое» содержит 18 твиков (13 из первого референса + 5 новых),
-    /// по порядку, и у каждого заполнены описание, подробность и иконка.
+    /// Твики категории в том же порядке, в каком их показывает UI (по раскладке).
+    fn ordered_in_cat(cat: &str) -> Vec<&'static Tweak> {
+        let order = crate::tweak_layout_order();
+        let mut list: Vec<&'static Tweak> = TWEAKS.iter().filter(|t| t.in_cat(cat)).collect();
+        list.sort_by_key(|t| {
+            order
+                .get(t.title)
+                .copied()
+                .unwrap_or((usize::MAX, usize::MAX))
+        });
+        list
+    }
+
+    /// Категория «Базовое»: 18 твиков по группам (обновления, службы, игры,
+    /// планировщик, диск, диагностика), у каждого заполнены тексты и иконка.
     #[test]
     fn basic_category_matches_reference() {
-        let basic: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Базовое")).collect();
+        let basic = ordered_in_cat("Базовое");
         let titles: Vec<&str> = basic.iter().map(|t| t.title).collect();
         assert_eq!(
             titles,
             vec![
-                "Акселерация мыши",
                 "Автообновление драйверов при запуске системы",
-                "Автообновление карт",
-                "Автообновление приложений магазина",
                 "Приостановить Обновления Windows",
                 "Оптимизация доставки",
+                "Отключить зарезервированное хранилище",
                 "Работа UWP приложений в фоне",
+                "Автообновление приложений магазина",
+                "Автообновление карт",
                 "Индексация",
                 "SysMain (Prefetch, Superfetch...)",
-                "Драйвера диагностики",
                 "Ускорение запуска и фоновая работа Edge",
                 "Игровой режим",
                 "HAGS",
@@ -4597,6 +5248,7 @@ mod tests {
                 "Группировка служб (svchosts.exe)",
                 "Обновление последнего доступа NTFS",
                 "Конвенция имен файлов 8.3",
+                "Драйвера диагностики",
                 "Диагностические события",
             ]
         );
@@ -4616,11 +5268,11 @@ mod tests {
         assert!(TWEAKS.iter().any(|t| t.in_cat("Приватность")));
     }
 
-    /// Категория «Кастомизация» содержит ровно 23 твика из референса, по порядку,
-    /// без блоков рекомендаций; описания и подробности заполнены.
+    /// Категория «Кастомизация»: 35 твиков по группам (оформление, Проводник,
+    /// панель задач, Пуск, подсказки, контекстное меню, запуск, ввод).
     #[test]
     fn customization_category_matches_reference() {
-        let custom: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Кастомизация")).collect();
+        let custom = ordered_in_cat("Кастомизация");
         let titles: Vec<&str> = custom.iter().map(|t| t.title).collect();
         assert_eq!(
             titles,
@@ -4628,26 +5280,38 @@ mod tests {
                 "Уменьшить визуальные эффекты",
                 "Прозрачность Windows",
                 "Сжатие фона рабочего стола",
+                "Тонкий скроллбар",
+                "Ускорить мерцание курсора",
+                "Показывать расширения файлов",
+                "Открывать «Этот компьютер» по Win+E",
+                "Показывать скрытые системные файлы",
+                "Ярлыки без стрелок",
+                "Названия ярлыков без приставки «Ярлык для»",
+                "Ускорить появление превью на панели задач",
+                "Отключить центр уведомлений",
                 "Результаты из интернета в Поиске",
                 "WebView2 для Поиска",
-                "Customer Experience",
                 "Рекомендуемые приложения в меню Пуск",
-                "Spotlight",
                 "Скрыть наиболее используемые приложения",
+                "Customer Experience",
+                "Spotlight",
+                "Отключить предложение завершить настройку",
                 "Dual Boot в контекстном меню",
                 "Очистка кэша ОЗУ в контекстном меню",
                 "Очистка мусора в контекстном меню",
                 "Схема питания в контекстном меню",
-                "Отслеживание недавно открытых документов",
                 "Задержка появления контекстного меню",
+                "Классическое контекстное меню Windows 11",
+                "Открыть командную строку в папке",
+                "Получить SHA-256 в контекстном меню",
+                "Копировать изображение в буфер обмена",
+                "Открывать .nfo в Блокноте",
+                "Стать владельцем и получить полный доступ",
                 "Ускорить запуск Windows",
                 "Экран блокировки",
                 "Залипание клавиш",
-                "Сбор текстовых сообщений и рукописного ввода",
-                "Обратная связь при вводе",
-                "Запись действий",
-                "Лента активности",
-                "Доступ сайтов к списку языков",
+                "Переключение раскладки по Ctrl+Shift",
+                "Включать NumLock при загрузке",
             ]
         );
         for t in &custom {
@@ -4734,22 +5398,24 @@ mod tests {
         }
     }
 
-    /// Категория «Приватность» содержит ровно 37 твиков из референса, по порядку,
-    /// с описаниями и подробностями, в едином стиле (без рекомендаций).
+    /// Категория «Приватность»: 50 твиков по группам (телеметрия, Dev-инструменты,
+    /// планировщик, реклама/поиск, системная приватность, разрешения приложений).
     #[test]
     fn privacy_category_matches_reference() {
-        let privacy: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Приватность")).collect();
+        let privacy = ordered_in_cat("Приватность");
         let titles: Vec<&str> = privacy.iter().map(|t| t.title).collect();
         assert_eq!(
             titles,
             vec![
                 "Службы телеметрии",
+                "Отключить телеметрию NVIDIA",
                 "CEIP/SQM",
                 "Телеметрия влияния приложения",
                 "Телеметрия в политике сбора данных",
                 "Телеметрия лицензии",
                 "Отчет об ошибках Windows (WER)",
                 "Inventory Collector",
+                "Отключить службу сбора журнала событий (Wecsvc)",
                 "Телеметрия Dot Net",
                 "Телеметрия PowerShell",
                 "Телеметрия веб-камеры",
@@ -4758,9 +5424,20 @@ mod tests {
                 "Напоминание о приложениях для улучшения производительности",
                 "Задачи CEIP",
                 "Обратная связь Windows и диагностика",
+                "Отключить телеметрию Microsoft Office",
+                "Отключить фоновое обновление синтеза речи",
+                "Отключить рекламный идентификатор и рекламу",
+                "Отключить эксперименты Microsoft",
+                "Отключить Cortana",
+                "Доступ сайтов к списку языков",
                 "Поставщик местоположения Windows",
                 "Синхронизация в облаке",
                 "Отказ от согласия на конфиденциальность Windows",
+                "Отслеживание недавно открытых документов",
+                "Запись действий",
+                "Лента активности",
+                "Сбор текстовых сообщений и рукописного ввода",
+                "Обратная связь при вводе",
                 "Доступ приложений к местоположению",
                 "Доступ приложений к информации об учетной записи",
                 "Доступ приложений к данным о движении",
@@ -4787,8 +5464,9 @@ mod tests {
             assert!(!t.detail.is_empty(), "{}: пустое подробное описание", t.title);
             assert!(!t.icon.is_empty(), "{}: нет иконки", t.title);
         }
-        // Всего твиков: 18 базовых + 23 кастомизации + 37 приватности + 5 безопасности + 8 разного + 13 задач.
-        assert_eq!(TWEAKS.len(), 104);
+        // Всего твиков: 104 базовых категорий + 31 перенесённый из Win 10 Tweaker
+        // (диагностика памяти вошла в существующую «Задачи для диагностики»).
+        assert_eq!(TWEAKS.len(), 135);
         // «Отказ от согласия» — единственный твик категории с положительным статусом.
         let positive: Vec<&str> = privacy
             .iter()
@@ -4838,19 +5516,23 @@ mod tests {
         }
     }
 
-    /// Категория «Безопасность»: 5 твиков по порядку, с группами (включая отключение Defender).
+    /// Категория «Безопасность»: 8 твиков по группам (базовая защита, UAC,
+    /// Defender/SmartScreen, шифрование и CPU-митигации, сеть/DRM).
     #[test]
     fn security_category_matches_reference() {
-        let security: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Безопасность")).collect();
+        let security = ordered_in_cat("Безопасность");
         let titles: Vec<&str> = security.iter().map(|t| t.title).collect();
         assert_eq!(
             titles,
             vec![
                 "AMSI",
+                "Запретить автозапуск съёмных носителей",
+                "Отключить UAC (Контроль учётных записей)",
+                "Отключить SmartScreen",
+                "Отключение дефендера Windows",
                 "Автошифрование",
                 "Spectre v2",
                 "HDCP",
-                "Отключение дефендера Windows",
             ]
         );
         for t in &security {
@@ -4863,7 +5545,10 @@ mod tests {
             .filter(|t| t.positive)
             .map(|t| t.title)
             .collect();
-        assert_eq!(positive, vec!["Spectre v2"]);
+        assert_eq!(
+            positive,
+            vec!["Запретить автозапуск съёмных носителей", "Spectre v2"]
+        );
     }
 
     /// Все твики «Безопасности» реально переключаются и откатываются.
@@ -4898,6 +5583,7 @@ mod tests {
                 "Spectre v2",
                 "HDCP",
                 "Отключение дефендера Windows",
+                "Отключить UAC (Контроль учётных записей)",
             ]
         );
     }
@@ -5150,10 +5836,11 @@ mod tests {
         println!("BOOST: исходные значения всех {} твиков восстановлены", initial.len());
     }
 
-    /// Категория «Разное»: 8 твиков по порядку, у всех заполнены тексты и иконки.
+    /// Категория «Разное»: 11 твиков по группам (сеть/мультимедиа, процессор/память,
+    /// питание/ввод, загрузка/безопасность), у всех заполнены тексты и иконки.
     #[test]
     fn misc_category_matches_reference() {
-        let misc: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Разное")).collect();
+        let misc = ordered_in_cat("Разное");
         let titles: Vec<&str> = misc.iter().map(|t| t.title).collect();
         assert_eq!(
             titles,
@@ -5163,9 +5850,12 @@ mod tests {
                 "TSX",
                 "LargeSystemCache",
                 "Power Throttling",
+                "Отключить файл гибернации",
+                "Акселерация мыши",
                 "MouseDataQueueSize",
                 "KeyboardDataQueueSize",
                 "Windows Platform Binary Table",
+                "Классическое меню загрузки по F8",
             ]
         );
         for t in &misc {
@@ -5187,7 +5877,7 @@ mod tests {
     /// Категория «Задачи»: 13 твиков по порядку, у всех заполнены тексты и иконки.
     #[test]
     fn tasks_category_matches_reference() {
-        let tasks: Vec<&Tweak> = TWEAKS.iter().filter(|t| t.in_cat("Задачи")).collect();
+        let tasks = ordered_in_cat("Задачи");
         let titles: Vec<&str> = tasks.iter().map(|t| t.title).collect();
         assert_eq!(
             titles,
@@ -5197,14 +5887,14 @@ mod tests {
                 "Мобильная сеть",
                 "Авто-определение прокси",
                 "Авто-проверка производительности",
-                "Установка и удаление языков",
-                "Синхронизация Microsoft",
-                "Microsoft Store",
                 "Задачи для анализа",
                 "Задачи для диагностики",
+                "Установка и удаление языков",
+                "Microsoft Store",
+                "Задачи, связанные с HDD",
+                "Синхронизация Microsoft",
                 "Удалённое управление",
                 "Обновление политики",
-                "Задачи, связанные с HDD",
             ]
         );
         for t in &tasks {
@@ -5319,6 +6009,323 @@ mod tests {
             total_found,
             total_paths,
             TWEAKS.iter().filter(|t| t.in_cat("Задачи")).count()
+        );
+    }
+
+    /// Все 31 твик, перенесённые из Win 10 Tweaker.
+    const W10T_TITLES: &[&str] = &[
+        "Отключить рекламный идентификатор и рекламу",
+        "Отключить телеметрию NVIDIA",
+        "Отключить эксперименты Microsoft",
+        "Отключить фоновое обновление синтеза речи",
+        "Отключить телеметрию Microsoft Office",
+        "Отключить службу сбора журнала событий (Wecsvc)",
+        "Стать владельцем и получить полный доступ",
+        "Открыть командную строку в папке",
+        "Получить SHA-256 в контекстном меню",
+        "Копировать изображение в буфер обмена",
+        "Открывать .nfo в Блокноте",
+        "Показывать расширения файлов",
+        "Открывать «Этот компьютер» по Win+E",
+        "Показывать скрытые системные файлы",
+        "Ярлыки без стрелок",
+        "Названия ярлыков без приставки «Ярлык для»",
+        "Классическое контекстное меню Windows 11",
+        "Ускорить появление превью на панели задач",
+        "Ускорить мерцание курсора",
+        "Тонкий скроллбар",
+        "Отключить UAC (Контроль учётных записей)",
+        "Отключить SmartScreen",
+        "Отключить Cortana",
+        "Запретить автозапуск съёмных носителей",
+        "Переключение раскладки по Ctrl+Shift",
+        "Отключить зарезервированное хранилище",
+        "Отключить файл гибернации",
+        "Включать NumLock при загрузке",
+        "Отключить центр уведомлений",
+        "Отключить предложение завершить настройку",
+        "Классическое меню загрузки по F8",
+    ];
+
+    /// Твики из Win 10 Tweaker разложены по тематическим категориям,
+    /// а не лежат в отдельных «окнах»-дублях.
+    #[test]
+    fn w10t_tweaks_are_sorted_into_categories() {
+        let expected: [(&str, &[&str]); 5] = [
+            (
+                "Приватность",
+                &[
+                    "Отключить рекламный идентификатор и рекламу",
+                    "Отключить телеметрию NVIDIA",
+                    "Отключить эксперименты Microsoft",
+                    "Отключить фоновое обновление синтеза речи",
+                    "Отключить телеметрию Microsoft Office",
+                    "Отключить службу сбора журнала событий (Wecsvc)",
+                    "Отключить Cortana",
+                ],
+            ),
+            (
+                "Кастомизация",
+                &[
+                    "Показывать расширения файлов",
+                    "Открывать «Этот компьютер» по Win+E",
+                    "Показывать скрытые системные файлы",
+                    "Ярлыки без стрелок",
+                    "Названия ярлыков без приставки «Ярлык для»",
+                    "Классическое контекстное меню Windows 11",
+                    "Ускорить появление превью на панели задач",
+                    "Ускорить мерцание курсора",
+                    "Тонкий скроллбар",
+                    "Стать владельцем и получить полный доступ",
+                    "Открыть командную строку в папке",
+                    "Получить SHA-256 в контекстном меню",
+                    "Копировать изображение в буфер обмена",
+                    "Открывать .nfo в Блокноте",
+                    "Переключение раскладки по Ctrl+Shift",
+                    "Включать NumLock при загрузке",
+                    "Отключить центр уведомлений",
+                    "Отключить предложение завершить настройку",
+                ],
+            ),
+            (
+                "Безопасность",
+                &[
+                    "Отключить UAC (Контроль учётных записей)",
+                    "Отключить SmartScreen",
+                    "Запретить автозапуск съёмных носителей",
+                ],
+            ),
+            ("Базовое", &["Отключить зарезервированное хранилище"]),
+            (
+                "Разное",
+                &[
+                    "Отключить файл гибернации",
+                    "Классическое меню загрузки по F8",
+                ],
+            ),
+        ];
+        let mut covered = 0usize;
+        for (cat, titles) in expected {
+            for title in titles {
+                covered += 1;
+                let t = TWEAKS
+                    .iter()
+                    .find(|t| t.title == *title)
+                    .unwrap_or_else(|| panic!("нет твика {}", title));
+                assert!(t.in_cat(cat), "{}: должен быть в категории {}", title, cat);
+                assert!(!t.desc.is_empty(), "{}: пустое описание", title);
+                assert!(!t.detail.is_empty(), "{}: пустое подробное описание", title);
+                assert!(!t.icon.is_empty(), "{}: нет иконки", title);
+                assert!(matches!(t.kind, TweakKind::Toggle), "{}: ожидался Toggle", title);
+            }
+        }
+        assert_eq!(covered, W10T_TITLES.len());
+        for title in W10T_TITLES {
+            let t = TWEAKS
+                .iter()
+                .find(|t| t.title == *title)
+                .unwrap_or_else(|| panic!("нет твика {}", title));
+            assert!(
+                !matches!(
+                    t.primary_cat(),
+                    "Интерфейс" | "Контекстное меню" | "Конфиденциальность" | "Система"
+                ),
+                "{}: остался в старой категории {}",
+                title,
+                t.primary_cat()
+            );
+        }
+        let warn: Vec<&str> = TWEAKS
+            .iter()
+            .filter(|t| W10T_TITLES.contains(&t.title) && t.warn)
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(
+            warn,
+            vec![
+                "Стать владельцем и получить полный доступ",
+                "Отключить UAC (Контроль учётных записей)",
+                "Отключить SmartScreen",
+                "Классическое меню загрузки по F8",
+            ]
+        );
+    }
+
+    /// Отдельная живая проверка гибернации: создаёт и удаляет hiberfil.sys,
+    /// поэтому не входит в общий прогон. Запускать вручную при желании.
+    #[test]
+    #[ignore = "создаёт/удаляет hiberfil.sys; запускать вручную"]
+    fn live_hibernation_toggle_and_revert() {
+        let t = TWEAKS
+            .iter()
+            .find(|t| t.title == "Отключить файл гибернации")
+            .expect("твик гибернации");
+        toggle_and_revert(t);
+    }
+
+    /// Живая проверка перенесённых из Win 10 Tweaker твиков:
+    /// переключает каждый доступный твик и возвращает исходное состояние.
+    /// Гибернация пропускается, чтобы не создавать/не удалять hiberfil.sys.
+    #[test]
+    fn w10t_tweaks_toggle_and_revert() {
+        for t in TWEAKS.iter().filter(|t| W10T_TITLES.contains(&t.title)) {
+            if t.title == "Отключить файл гибернации" {
+                continue;
+            }
+            toggle_and_revert(t);
+        }
+    }
+
+    /// Живая проверка на пересечения: если включение одного твика меняет
+    /// состояние другого твика — это дубликат или частичное наложение.
+    /// Запускать вручную: `cargo test live_cross_tweak_overlaps -- --ignored --nocapture`
+    #[test]
+    #[ignore = "переключает все доступные твики и возвращает их обратно; запускать вручную"]
+    fn live_cross_tweak_overlaps() {
+        let tweaks: Vec<&Tweak> = TWEAKS.iter().collect();
+        let mut overlaps: Vec<String> = Vec::new();
+        let mut checked = 0usize;
+        for a in &tweaks {
+            if !matches!(a.kind, TweakKind::Toggle) {
+                continue;
+            }
+            if a.title == "Отключить файл гибернации" {
+                continue;
+            }
+            let Some(initial) = read_state(a) else {
+                continue;
+            };
+            let target = !initial;
+            let before: Vec<Option<bool>> = tweaks.iter().map(|t| read_state(t)).collect();
+            if apply_tweak(a, target).is_err() {
+                continue;
+            }
+            checked += 1;
+            for (i, b) in tweaks.iter().enumerate() {
+                if b.title == a.title {
+                    continue;
+                }
+                let after = read_state(b);
+                if after != before[i] {
+                    overlaps.push(format!(
+                        "«{}» ({:?}→{:?}) меняет «{}» ({:?}→{:?})",
+                        a.title, before[i], target, b.title, before[i], after
+                    ));
+                }
+            }
+            // Возвращаем исходное состояние.
+            let _ = apply_tweak(a, initial);
+        }
+        overlaps.sort();
+        overlaps.dedup();
+        println!("Проверено твиков: {}", checked);
+        for o in &overlaps {
+            println!("ПЕРЕСЕЧЕНИЕ: {}", o);
+        }
+        assert!(overlaps.is_empty(), "найдены пересечения твиков: {:#?}", overlaps);
+    }
+
+    /// Заголовки твиков уникальны, а пути задач не повторяются между наборами.
+    #[test]
+    fn titles_and_task_paths_are_unique() {
+        let mut titles = std::collections::HashSet::new();
+        for t in TWEAKS {
+            assert!(titles.insert(t.title), "дублирующийся твик: {}", t.title);
+        }
+        let lists: &[(&str, &[&str])] = &[
+            ("INVENTORY_TASKS", INVENTORY_TASKS),
+            ("TASK_CEIP", TASK_CEIP),
+            ("TASK_DEVICE", TASK_DEVICE),
+            ("TASK_FEEDBACK", TASK_FEEDBACK),
+            ("TASK_PROGRAM_DATA", TASK_PROGRAM_DATA),
+            ("TASK_QUEUE_REPORTING", TASK_QUEUE_REPORTING),
+            ("TASK_STARTUP_APP", TASK_STARTUP_APP),
+            ("TASKS_ANALYSIS", TASKS_ANALYSIS),
+            ("TASKS_DIAGNOSTICS", TASKS_DIAGNOSTICS),
+            ("TASKS_FLIGHTING", TASKS_FLIGHTING),
+            ("TASKS_HDD", TASKS_HDD),
+            ("TASKS_LANGUAGES", TASKS_LANGUAGES),
+            ("TASKS_MAPS", TASKS_MAPS),
+            ("TASKS_MOBILE", TASKS_MOBILE),
+            ("TASKS_POLICY", TASKS_POLICY),
+            ("TASKS_PROXY", TASKS_PROXY),
+            ("TASKS_REMOTE_ASSISTANCE", TASKS_REMOTE_ASSISTANCE),
+            ("TASKS_SETTINGSYNC", TASKS_SETTINGSYNC),
+            ("TASKS_STORE", TASKS_STORE),
+            ("TASKS_WINSAT", TASKS_WINSAT),
+        ];
+        let mut owners: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (name, list) in lists {
+            let mut local = std::collections::HashSet::new();
+            for path in *list {
+                assert!(local.insert(*path), "{}: дубль внутри набора: {}", name, path);
+                if let Some(prev) = owners.insert(path, name) {
+                    panic!("задача {} встречается в {} и {}", path, prev, name);
+                }
+            }
+        }
+    }
+
+    /// Службы не должны одновременно управляться несколькими твиками.
+    #[test]
+    fn service_lists_have_no_overlaps() {
+        let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut add = |list: &str, name: &str| {
+            let key = name.to_lowercase();
+            if let Some(prev) = owners.insert(key, list.to_string()) {
+                panic!("служба {} встречается в {} и {}", name, prev, list);
+            }
+        };
+        for (name, _) in DIAG_SERVICES {
+            add("DIAG_SERVICES", name);
+        }
+        for (name, _) in TELEMETRY_SERVICES {
+            add("TELEMETRY_SERVICES", name);
+        }
+        for (name, _) in WER_SERVICES {
+            add("WER_SERVICES", name);
+        }
+        for (name, _) in INTEL_HDCP_SERVICES {
+            add("INTEL_HDCP_SERVICES", name);
+        }
+        for name in [
+            "MapsBroker",
+            "WSearch",
+            "SysMain",
+            "embeddedmode",
+            "NvTelemetryContainer",
+            "Wecsvc",
+        ] {
+            add("одиночный твик", name);
+        }
+    }
+
+    /// Вместо безликого «Недоступно» у каждого твика понятная причина:
+    /// что именно не найдено в системе и почему менять нечего.
+    #[test]
+    fn unavailable_status_is_explanatory() {
+        for t in TWEAKS {
+            let label = t.status_text(None);
+            assert!(!label.is_empty(), "{}: пустая подпись", t.title);
+            assert_ne!(label, "Недоступно", "{}: старая подпись", t.title);
+            assert!(!t.unavailable_hint().is_empty(), "{}: нет пояснения", t.title);
+        }
+        let find = |title: &str| TWEAKS.iter().find(|t| t.title == title).unwrap();
+        assert_eq!(
+            find("Отключить телеметрию Microsoft Office").unavailable_text(),
+            "Office не найден"
+        );
+        assert_eq!(
+            find("Отключить телеметрию NVIDIA").unavailable_text(),
+            "NVIDIA не найдена"
+        );
+        assert_eq!(
+            find("Отключить фоновое обновление синтеза речи").unavailable_text(),
+            "Задача не найдена"
+        );
+        assert_eq!(
+            find("Задачи Windows Insider (Flighting)").unavailable_text(),
+            "Задач нет в системе"
         );
     }
 }

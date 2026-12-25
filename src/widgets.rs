@@ -60,6 +60,7 @@ pub fn title_bar(
     page_title: &str,
     page_icon: &str,
     logo: &egui::TextureHandle,
+    minimize_to_tray: bool,
 ) {
     let bar = ui.max_rect();
     let ctx = ui.ctx().clone();
@@ -172,7 +173,11 @@ pub fn title_bar(
                 Color32::from_rgb(34, 39, 53),
                 regular::MINUS,
                 MUTED,
-                "Свернуть",
+                if minimize_to_tray {
+                    "Свернуть в трей"
+                } else {
+                    "Свернуть"
+                },
             ),
             1 => (
                 Color32::from_rgb(34, 39, 53),
@@ -212,7 +217,13 @@ pub fn title_bar(
         let response = response.on_hover_text(tooltip);
         if response.clicked() {
             match i {
-                0 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                0 => {
+                    if minimize_to_tray {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    }
+                }
                 1 => toggle_maximized(&ctx, is_maximized),
                 _ => ctx.send_viewport_cmd(ViewportCommand::Close),
             }

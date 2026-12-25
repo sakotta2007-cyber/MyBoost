@@ -4,16 +4,23 @@ mod cleanup;
 mod fixes;
 mod fixes_catalog;
 mod games;
+mod games_scan;
 mod power;
+mod power_picker;
 mod sys;
+mod tray;
 mod tweaks;
+mod tweaks_extra;
 mod uninstall;
 mod update;
 mod widgets;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +41,7 @@ const CARD: Color32 = Color32::from_rgb(24, 27, 34); // #181B22
 const CARD_HOVER: Color32 = Color32::from_rgb(31, 35, 46); // #1F232E
 const INPUT_BG: Color32 = Color32::from_rgb(20, 23, 30); // #14171E
 const LINE: Color32 = Color32::from_rgb(38, 42, 54); // #262A36
+const LINE_SOFT: Color32 = Color32::from_rgb(32, 36, 47); // #20242F
 const ACCENT: Color32 = Color32::from_rgb(91, 108, 255); // #5B6CFF
 const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6
 const ACCENT_LIGHT: Color32 = Color32::from_rgb(147, 160, 255);
@@ -44,6 +52,7 @@ const YELLOW: Color32 = Color32::from_rgb(251, 191, 36);
 const RED: Color32 = Color32::from_rgb(248, 113, 113);
 const TEXT: Color32 = Color32::from_rgb(232, 234, 242);
 const MUTED: Color32 = Color32::from_rgb(139, 147, 167);
+const MUTED_2: Color32 = Color32::from_rgb(179, 185, 203); // #B3B9CB
 const WHITE: Color32 = Color32::WHITE;
 
 /// Сколько точек хранит каждый спарклайн (обновление раз в 2 с → 2 минуты).
@@ -176,7 +185,7 @@ struct ApplyItem {
     status: ApplyStatus,
 }
 
-/// Задание на применение выбранных твиков (показывается в мини-окне).
+/// Задание на применение выбранных твиков (показывается в модальном окне).
 struct ApplyJob {
     items: Vec<ApplyItem>,
     /// Статус точки восстановления; `None` — задание запущено без неё (принудительная кнопка).
@@ -185,6 +194,12 @@ struct ApplyJob {
     reboot_needed: bool,
     done_count: usize,
     failed_count: usize,
+    /// Флаг для фонового потока: остановиться после текущего твика.
+    cancel: Arc<AtomicBool>,
+    /// Пользователь нажал «Остановить после текущего».
+    cancelled: bool,
+    /// На экране итогов показывать все пункты, а не только ошибки.
+    show_all: bool,
 }
 
 /// События фонового применения твиков.
@@ -205,6 +220,7 @@ enum Msg {
     UninstallDone(UninstallReport),
     CleanupScan(cleanup::CleanupScan),
     CleanupDone(cleanup::CleanupReport),
+    CleanupSizes(u64, f64, f64, f64),
     ApplyEvent(ApplyEvent),
     Action(Result<String, String>),
     BoostDone(Result<String, String>),
@@ -213,6 +229,8 @@ enum Msg {
     PowerAction(Result<String, String>),
     FixesScan(Vec<fixes::FoundFix>),
     FixDone(Result<String, String>),
+    GamesScan(Vec<games_scan::DetectedGame>),
+    Tweaks(u64, Vec<TweakRow>),
 }
 
 /// Состояние вкладки «Электропитание».
@@ -270,11 +288,16 @@ struct GamesUi {
     add_dialog: bool,
     add_name: String,
     add_path: String,
+    add_exe: String,
     add_error: Option<String>,
     // Окно «Указать путь».
     path_dialog: bool,
     path_input: String,
+    path_exe_input: String,
     path_error: Option<String>,
+    // Автопоиск установленных игр.
+    /// Идёт фоновое сканирование компьютера.
+    scanning: bool,
     // Подтверждение удаления пользовательской игры.
     confirm_delete: Option<String>,
 }
@@ -298,10 +321,13 @@ impl GamesUi {
             add_dialog: false,
             add_name: String::new(),
             add_path: String::new(),
+            add_exe: String::new(),
             add_error: None,
             path_dialog: false,
             path_input: String::new(),
+            path_exe_input: String::new(),
             path_error: None,
+            scanning: false,
             confirm_delete: None,
         }
     }
@@ -357,6 +383,10 @@ impl UpdateUi {
 
 struct App {
     page: Page,
+    /// Контекст egui для пробуждения перерисовки из фоновых потоков.
+    ctx: egui::Context,
+    /// Иконка в системном трее (живёт, пока открыто приложение).
+    tray: Option<tray::TrayHandle>,
     /// Текстура логотипа MyBoost (шапка окна и раскрытая панель слева).
     logo_tex: egui::TextureHandle,
     /// Раскрыта ли левая панель (открывается при наведении на иконочный рельс).
@@ -380,7 +410,7 @@ struct App {
     /// Отчёт о последнем выпиливании.
     uninstall_report: Option<UninstallReport>,
     /// Результаты сканирования мусора для подвкладки «Очистка».
-    cleanup_scan: Option<cleanup::CleanupScan>,
+    cleanup_scan: Option<Arc<cleanup::CleanupScan>>,
     cleanup_busy: bool,
     /// Название задачи очистки, которая выполняется прямо сейчас.
     cleanup_running: Option<String>,
@@ -392,8 +422,15 @@ struct App {
     startup_busy: bool,
     last_live: Instant,
     last_slow: Instant,
+    /// Время последнего «медленного» сбора статичной информации о системе.
+    last_system_slow: Instant,
+    /// Последние размеры TEMP/D3D/NV-кэшей (приходят из фонового потока).
+    cleanup_sizes: Option<(f64, f64, f64)>,
+    cleanup_sizes_seq: u64,
     prev_cpu: HashMap<u32, (f64, Instant)>,
     tweak_rows: Vec<TweakRow>,
+    /// Номер последнего фонового перечитывания состояний твиков.
+    tweaks_reload_seq: u64,
     /// Выбранные, но ещё не применённые изменения твиков (ключ — название твика).
     pending_tweaks: HashMap<&'static str, PendingChange>,
     /// Текущее задание применения (мини-окно с прогрессом и кнопками перезагрузки).
@@ -421,6 +458,12 @@ struct App {
     cpu_history: VecDeque<f64>,
     /// История использования ОЗУ, % (60 точек).
     ram_history: VecDeque<f64>,
+    /// История загрузки видеокарты, % (60 точек).
+    gpu_history: VecDeque<f64>,
+    /// Раскрыта ли сводка обновлений в шапке «Главной».
+    home_update_open: bool,
+    /// Раскрыта ли панель «Все датчики» на «Главной».
+    home_sensors_open: bool,
     /// Встроенный обновлятор.
     update: UpdateUi,
     /// Вкладка «Электропитание» в разделе «Оптимизация».
@@ -446,6 +489,34 @@ fn app_icon() -> std::sync::Arc<egui::viewport::IconData> {
     })
 }
 
+fn fmt_gb_ru(gb: f64) -> String {
+    format!("{:.2} ГБ", gb.max(0.0)).replace('.', ",")
+}
+
+/// Поиск подстроки без учёта регистра: для ASCII не создаёт промежуточных строк.
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn show_console_or_skip(no_ui: bool, title: &str, lines: &[(String, sys::ConsoleTone)]) {
+    if no_ui {
+        return;
+    }
+    let refs: Vec<(&str, sys::ConsoleTone)> =
+        lines.iter().map(|(s, t)| (s.as_str(), *t)).collect();
+    // Как у BoosterX: консоль показывает результат 5 секунд и сама закрывается.
+    sys::console_report(title, &refs, 5);
+}
+
 /// Режимы для пунктов контекстного меню рабочего стола (запуск без GUI).
 /// Возвращает `Some(код выхода)`, если приложение вызвано с `--ctx-*`.
 fn run_cli_mode() -> Option<i32> {
@@ -466,36 +537,120 @@ fn run_cli_mode() -> Option<i32> {
         }
     };
     match first {
+        "--ctx-power" => Some(power_picker::run()),
         "--ctx-ram" => {
             sys::require_admin();
-            match sys::purge_standby_list() {
-                Ok(()) => Some(report("Кэш оперативной памяти очищен.".into(), true)),
-                Err(e) => Some(report(format!("Не удалось очистить кэш ОЗУ: {}", e), false)),
-            }
+            let before_mb = sys::system_cache_mb();
+            let mut lines: Vec<(String, sys::ConsoleTone)> = vec![(
+                "Выполняется очистка standby-кэша оперативной памяти...".to_string(),
+                sys::ConsoleTone::Header,
+            )];
+            let code = match sys::purge_standby_list() {
+                Ok(()) => {
+                    std::thread::sleep(Duration::from_millis(150));
+                    let after_mb = sys::system_cache_mb();
+                    let freed_mb = (before_mb - after_mb).max(0.0);
+                    lines.push((
+                        format!("Кэш до очистки: {}", fmt_gb_ru(before_mb / 1024.0)),
+                        sys::ConsoleTone::Text,
+                    ));
+                    lines.push((
+                        format!("Кэш после очистки: {}", fmt_gb_ru(after_mb / 1024.0)),
+                        sys::ConsoleTone::Text,
+                    ));
+                    lines.push((
+                        format!("Очищено: {}", fmt_gb_ru(freed_mb / 1024.0)),
+                        sys::ConsoleTone::Success,
+                    ));
+                    0
+                }
+                Err(e) => {
+                    lines.push((
+                        format!("Не удалось очистить кэш ОЗУ: {}", e),
+                        sys::ConsoleTone::Error,
+                    ));
+                    1
+                }
+            };
+            show_console_or_skip(no_ui, "MyBoost — Очистка кэша ОЗУ", &lines);
+            Some(code)
         }
         "--ctx-temp" => {
-            // По умолчанию чистим TEMP пользователя; --dir удобно для проверки.
-            let dir = match args.iter().position(|a| a == "--dir") {
-                Some(pos) => args
-                    .get(pos + 1)
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(sys::temp_dir),
-                None => sys::temp_dir(),
-            };
-            let (freed, errs) = sys::clean_dir(&dir);
-            let mb = freed as f64 / 1_048_576.0;
-            let tail = if errs > 0 {
-                format!("\nПропущено занятых файлов: {}", errs)
+            let mut lines: Vec<(String, sys::ConsoleTone)> = Vec::new();
+            let code;
+            // --dir оставлен для проверки на отдельной папке.
+            let dir = args
+                .iter()
+                .position(|a| a == "--dir")
+                .and_then(|pos| args.get(pos + 1))
+                .map(std::path::PathBuf::from);
+            if let Some(dir) = dir {
+                lines.push((
+                    "Выполняется очистка временных файлов...".to_string(),
+                    sys::ConsoleTone::Header,
+                ));
+                let (freed, errs) = sys::clean_dir(&dir);
+                lines.push((
+                    format!("Очистка: {}", dir.display()),
+                    sys::ConsoleTone::Text,
+                ));
+                lines.push((
+                    format!(
+                        "Освобождено: {}",
+                        fmt_gb_ru(freed as f64 / 1_073_741_824.0)
+                    ),
+                    sys::ConsoleTone::Success,
+                ));
+                if errs > 0 {
+                    lines.push((
+                        format!("Пропущено занятых или недоступных объектов: {}", errs),
+                        sys::ConsoleTone::Text,
+                    ));
+                }
+                code = 0;
             } else {
-                String::new()
-            };
-            Some(report(
-                format!(
-                    "Очистка временных файлов завершена.\nОсвобождено: {:.1} МБ{}",
-                    mb, tail
-                ),
-                true,
-            ))
+                let report = cleanup::clean(&["temp", "setup_logs"], "Очистка мусора");
+                lines.push((
+                    "Выполняется очистка основных временных файлов...".to_string(),
+                    sys::ConsoleTone::Header,
+                ));
+                for step in [
+                    "Очистка: временные файлы пользователя",
+                    "Очистка: временные файлы Windows",
+                    "Очистка: временные файлы служб",
+                    "Очистка: журналы установки Windows",
+                ] {
+                    lines.push((step.to_string(), sys::ConsoleTone::Text));
+                }
+                lines.push((
+                    format!(
+                        "Освобождено: {}",
+                        fmt_gb_ru(report.freed_bytes as f64 / 1_073_741_824.0)
+                    ),
+                    sys::ConsoleTone::Success,
+                ));
+                if report.skipped > 0 {
+                    lines.push((
+                        format!(
+                            "Пропущено занятых или недоступных объектов: {}",
+                            report.skipped
+                        ),
+                        sys::ConsoleTone::Text,
+                    ));
+                }
+                for msg in &report.messages {
+                    if !msg.starts_with("не удалось удалить") {
+                        lines.push((msg.clone(), sys::ConsoleTone::Error));
+                    }
+                }
+                code = if report.messages.iter().any(|m| m.starts_with("закройте")) {
+                    1
+                } else {
+                    0
+                };
+            }
+            show_console_or_skip(no_ui, "MyBoost — Очистка мусора", &lines);
+            Some(code)
         }
         "--ctx-boot" => {
             sys::require_admin();
@@ -776,18 +931,6 @@ fn score_color(score: u32) -> Color32 {
     }
 }
 
-fn score_level(score: u32) -> &'static str {
-    if score >= 85 {
-        "Отлично"
-    } else if score >= 60 {
-        "Хорошо"
-    } else if score >= 35 {
-        "Средне"
-    } else {
-        "Низкий"
-    }
-}
-
 fn score_detail(score: u32) -> &'static str {
     if score >= 85 {
         "Система настроена отлично"
@@ -891,7 +1034,7 @@ fn section_title(ui: &mut Ui, icon: &str, text: &str) {
 fn draw_table(
     ui: &mut Ui,
     cols: &[(&str, f32, bool)],
-    rows: &[Vec<(String, Option<Color32>)>],
+    rows: &[Vec<(Cow<'_, str>, Option<Color32>)>],
     selected: Option<usize>,
 ) -> Option<usize> {
     let avail = ui.available_width();
@@ -949,6 +1092,7 @@ fn draw_table(
                     };
                     if let Some((text, col)) = rows[idx].get(i) {
                         let color = col.unwrap_or(TEXT);
+                        let text: &str = text.as_ref();
                         if *right {
                             p.text(
                                 Pos2::new(x + cw - 6.0, rect.center().y),
@@ -958,7 +1102,7 @@ fn draw_table(
                                 color,
                             );
                         } else {
-                            let galley = p.layout_no_wrap(text.clone(), FontId::proportional(13.5), color);
+                            let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(13.5), color);
                             let max_w = (cw - 8.0).max(10.0);
                             let pos = Pos2::new(x + 2.0, rect.center().y - galley.size().y / 2.0);
                             if galley.size().x > max_w {
@@ -982,136 +1126,600 @@ fn draw_table(
     clicked
 }
 
-struct StatCard<'a> {
-    title: &'a str,
-    icon: &'a str,
-    value: &'a str,
-    sub: &'a str,
-    accent: Color32,
-    badge: Option<(&'a str, Color32)>,
-    frac: Option<(f32, Color32)>,
-    /// История значений для спарклайна и верх шкалы (например, 100.0 для процентов).
-    spark: Option<(&'a VecDeque<f64>, f64)>,
+// ---------- виджеты и помощники «Главной» (концепт E) ----------
+
+/// Тонкая горизонтальная линия-разделитель для плоских блоков «Главной».
+fn home_hairline(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(1.0), 1.0),
+        Sense::hover(),
+    );
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, LINE_SOFT));
 }
 
-fn stat_card(ui: &mut Ui, w: f32, h: f32, cfg: StatCard<'_>) {
-    card(ui, card_frame(), |ui| {
-        let inner_w = (w - 32.0).max(10.0);
-        ui.set_width(inner_w);
-        ui.set_height((h - 32.0).max(10.0));
-        // На узком окне (4 карточки в ряд) чуть уменьшаем кегль значения,
-        // чтобы название процессора/версия Windows не обрезались многоточием.
-        let value_size = if inner_w < 142.0 {
-            12.5
-        } else if inner_w < 158.0 {
-            14.0
+/// Русская форма существительного после числа.
+fn home_plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let n10 = n % 10;
+    let n100 = n % 100;
+    if n10 == 1 && n100 != 11 {
+        one
+    } else if (2..=4).contains(&n10) && !(12..=14).contains(&n100) {
+        few
+    } else {
+        many
+    }
+}
+
+/// Число с пробелами между разрядами: 1683 → «1 683».
+fn home_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Спарклайн без внутренней рамки в заданном прямоугольнике.
+fn paint_home_sparkline(
+    p: &egui::Painter,
+    rect: Rect,
+    values: &VecDeque<f64>,
+    color: Color32,
+    max_value: f64,
+) {
+    if values.is_empty() {
+        return;
+    }
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + 4.0),
+        Pos2::new(rect.right(), rect.bottom() - 2.0),
+    );
+    let max_value = max_value.max(f64::EPSILON);
+    let count = values.len();
+    let mut pts: Vec<Pos2> = Vec::with_capacity(count);
+    for (i, value) in values.iter().enumerate() {
+        let x = if count > 1 {
+            plot.left() + plot.width() * i as f32 / (count - 1) as f32
         } else {
-            16.0
+            plot.center().x
         };
-        ui.spacing_mut().item_spacing.y = 0.0;
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-            ui.painter()
-                .rect_filled(icon_rect, CornerRadius::same(6), tint(cfg.accent, 28));
-            ui.painter().text(
-                icon_rect.center(),
-                Align2::CENTER_CENTER,
-                cfg.icon,
-                widgets::icon_font(13.0),
-                cfg.accent,
-            );
-            ui.label(RichText::new(cfg.title).size(10.5).color(MUTED));
-            if let Some((text, color)) = cfg.badge {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    badge(ui, text, color);
-                });
-            }
-        });
-        ui.add_space(5.0);
-        ui.add(
-            egui::Label::new(RichText::new(cfg.value).font(font_bold(value_size)).color(TEXT))
-                .truncate(),
-        );
-        if let Some((frac, col)) = cfg.frac {
-            ui.add_space(7.0);
-            progress_bar(ui, ui.available_width(), 6.0, frac, col);
+        let norm = (*value / max_value).clamp(0.0, 1.0) as f32;
+        pts.push(Pos2::new(x, plot.bottom() - norm * plot.height()));
+    }
+    if pts.len() >= 2 {
+        let mut fill = egui::epaint::Mesh::default();
+        let top_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42);
+        let bottom_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+        for pt in &pts {
+            fill.colored_vertex(*pt, top_color);
+            fill.colored_vertex(Pos2::new(pt.x, plot.bottom()), bottom_color);
         }
-        if let Some((history, max)) = cfg.spark {
-            ui.add_space(5.0);
-            widgets::sparkline(ui, history, 34.0, cfg.accent, max);
+        for i in 0..pts.len() - 1 {
+            let b = (i * 2) as u32;
+            fill.add_triangle(b, b + 1, b + 2);
+            fill.add_triangle(b + 1, b + 3, b + 2);
         }
-        // Подпись прижата к низу карточки, чтобы все четыре карточки выглядели ровно.
-        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(cfg.sub).size(11.5).color(MUTED)).truncate(),
-            );
-        });
-    });
+        p.add(egui::Shape::mesh(fill));
+        p.add(egui::Shape::line(pts, Stroke::new(1.6, color)));
+    } else if let Some(pt) = pts.first() {
+        p.circle_filled(*pt, 2.0, color);
+    }
 }
 
-fn info_row(ui: &mut Ui, label: &str, value: &str) {
-    // ui.horizontal создаёт строку высотой spacing.interact_size.y, поэтому уменьшаем его заранее
-    let old = ui.spacing().interact_size.y;
-    ui.spacing_mut().interact_size.y = 18.0;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(13.0).color(MUTED));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(truncate_chars(value, 48)).size(13.0).color(TEXT));
-        });
-    });
-    ui.spacing_mut().interact_size.y = old;
+enum HomeViz<'a> {
+    Spark {
+        values: &'a VecDeque<f64>,
+        color: Color32,
+        max: f64,
+    },
+    Bar {
+        frac: f32,
+        color: Color32,
+    },
+}
+
+/// Рисует строку текста с обрезкой многоточием; возвращает ширину нарисованного.
+fn home_draw_text_fit(
+    p: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> f32 {
+    let mut galley = p.layout_no_wrap(text.to_string(), font.clone(), color);
+    if galley.size().x > max_w {
+        let mut chars: Vec<char> = text.chars().collect();
+        while chars.len() > 1 {
+            chars.pop();
+            let mut short: String = chars.iter().collect();
+            short.push('…');
+            let g = p.layout_no_wrap(short, font.clone(), color);
+            if g.size().x <= max_w {
+                galley = g;
+                break;
+            }
+        }
+    }
+    let width = galley.size().x;
+    p.galley(pos, galley, color);
+    width
+}
+
+/// Верхняя карточка «Главной»: иконка, название, значение, один график и строка «Загружено на X%».
+fn home_stat_card(
+    ui: &mut Ui,
+    w: f32,
+    h: f32,
+    title: &str,
+    icon: &str,
+    accent: Color32,
+    value: &str,
+    viz: HomeViz<'_>,
+    percent: f32,
+    percent_color: Color32,
+    extra: Option<&str>,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(14), CARD);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, LINE),
+        egui::StrokeKind::Inside,
+    );
+    let content = Rect::from_min_max(
+        Pos2::new(rect.left() + 16.0, rect.top() + 13.0),
+        Pos2::new(rect.right() - 16.0, rect.bottom() - 12.0),
+    );
+
+    // Шапка: иконка + название.
+    let icon_rect = Rect::from_min_size(content.min, Vec2::splat(22.0));
+    p.rect_filled(icon_rect, CornerRadius::same(6), tint(accent, 30));
+    p.text(
+        icon_rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        widgets::icon_font(13.0),
+        accent,
+    );
+    p.text(
+        Pos2::new(icon_rect.right() + 7.0, icon_rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(10.0),
+        MUTED,
+    );
+
+    // Значение.
+    home_draw_text_fit(
+        &p,
+        Pos2::new(content.left(), content.top() + 29.0),
+        value,
+        font_bold(16.0),
+        TEXT,
+        content.width(),
+    );
+
+    // Один график на метрику.
+    let viz_rect = Rect::from_min_max(
+        Pos2::new(content.left(), content.top() + 57.0),
+        Pos2::new(content.right(), content.top() + 87.0),
+    );
+    match viz {
+        HomeViz::Spark { values, color, max } => {
+            paint_home_sparkline(&p, viz_rect, values, color, max);
+        }
+        HomeViz::Bar { frac, color } => {
+            let bar_rect = Rect::from_min_size(
+                Pos2::new(viz_rect.left(), viz_rect.center().y - 2.0),
+                Vec2::new(viz_rect.width(), 4.0),
+            );
+            p.rect_filled(bar_rect, CornerRadius::same(2), Color32::from_rgb(35, 40, 56));
+            let frac = frac.clamp(0.0, 1.0);
+            if frac > 0.0 {
+                let fill_w = (bar_rect.width() * frac).max(4.0);
+                p.rect_filled(
+                    Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                    CornerRadius::same(2),
+                    color,
+                );
+            }
+        }
+    }
+
+    // Нижняя строка: «Загружено на X%» (+ общий объём для диска).
+    let footer_cy = content.bottom() - 7.0;
+    let mut x = content.left();
+    let g1 = p.layout_no_wrap("Загружено на ".to_string(), FontId::proportional(11.5), MUTED);
+    let w1 = g1.size().x;
+    let h1 = g1.size().y;
+    p.galley(Pos2::new(x, footer_cy - h1 * 0.5), g1, MUTED);
+    x += w1;
+    let g2 = p.layout_no_wrap(format!("{:.0}%", percent), font_bold(11.5), percent_color);
+    let w2 = g2.size().x;
+    let h2 = g2.size().y;
+    p.galley(Pos2::new(x, footer_cy - h2 * 0.5), g2, percent_color);
+    x += w2;
+    if let Some(extra) = extra {
+        let g3 = p.layout_no_wrap(
+            format!("  ·  всего {}", extra),
+            FontId::proportional(11.5),
+            MUTED,
+        );
+        let h3 = g3.size().y;
+        p.galley(Pos2::new(x, footer_cy - h3 * 0.5), g3, MUTED);
+    }
+}
+
+/// Строка проверки в карточке «Индекс системы».
+fn home_check_row(
+    ui: &mut Ui,
+    icon: &str,
+    icon_color: Color32,
+    label: &str,
+    value: &str,
+    top_line: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    if top_line {
+        p.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, LINE_SOFT));
+    }
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, LINE_SOFT));
+    p.text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        icon,
+        widgets::icon_font(14.0),
+        icon_color,
+    );
+    p.text(
+        Pos2::new(rect.left() + 22.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        MUTED,
+    );
+    let galley = p.layout_no_wrap(value.to_string(), font_bold(12.0), TEXT);
+    p.galley(
+        Pos2::new(
+            rect.right() - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        TEXT,
+    );
 }
 
 // ---------- карточки вкладки «Оптимизация» ----------
 
-/// Заголовки групп внутри категории «Базовое» (как в BoosterX):
-/// (заголовок, твик, перед которым он выводится).
-const BASIC_GROUPS: &[(&str, &str)] = &[
-    ("Службы и фоновые процессы", "Работа UWP приложений в фоне"),
-    ("Игры и графика", "Игровой режим"),
-    ("Планировщик и память", "Win32PrioritySeparation"),
-    ("Диск и файловая система", "Обновление последнего доступа NTFS"),
-    ("Обслуживание и диагностика", "Диагностические события"),
+/// Раскладка твиков по категориям и группам: категория → группа → твики
+/// в порядке показа. Это единственный источник порядка карточек в UI.
+const CATEGORY_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+    (
+        "Базовое",
+        &[
+            (
+                "Обновления Windows",
+                &[
+                    "Автообновление драйверов при запуске системы",
+                    "Приостановить Обновления Windows",
+                    "Оптимизация доставки",
+                    "Отключить зарезервированное хранилище",
+                ],
+            ),
+            (
+                "Службы и фоновые процессы",
+                &[
+                    "Работа UWP приложений в фоне",
+                    "Автообновление приложений магазина",
+                    "Автообновление карт",
+                    "Индексация",
+                    "SysMain (Prefetch, Superfetch...)",
+                    "Ускорение запуска и фоновая работа Edge",
+                ],
+            ),
+            ("Игры и графика", &["Игровой режим", "HAGS"]),
+            (
+                "Планировщик и память",
+                &["Win32PrioritySeparation", "Группировка служб (svchosts.exe)"],
+            ),
+            (
+                "Диск и файловая система",
+                &[
+                    "Обновление последнего доступа NTFS",
+                    "Конвенция имен файлов 8.3",
+                ],
+            ),
+            (
+                "Обслуживание и диагностика",
+                &["Драйвера диагностики", "Диагностические события"],
+            ),
+        ],
+    ),
+    (
+        "Кастомизация",
+        &[
+            (
+                "Оформление и интерфейс",
+                &[
+                    "Уменьшить визуальные эффекты",
+                    "Прозрачность Windows",
+                    "Сжатие фона рабочего стола",
+                    "Тонкий скроллбар",
+                    "Ускорить мерцание курсора",
+                ],
+            ),
+            (
+                "Проводник и рабочий стол",
+                &[
+                    "Показывать расширения файлов",
+                    "Открывать «Этот компьютер» по Win+E",
+                    "Показывать скрытые системные файлы",
+                    "Ярлыки без стрелок",
+                    "Названия ярлыков без приставки «Ярлык для»",
+                ],
+            ),
+            (
+                "Панель задач и уведомления",
+                &[
+                    "Ускорить появление превью на панели задач",
+                    "Отключить центр уведомлений",
+                ],
+            ),
+            (
+                "Поиск и меню Пуск",
+                &[
+                    "Результаты из интернета в Поиске",
+                    "WebView2 для Поиска",
+                    "Рекомендуемые приложения в меню Пуск",
+                    "Скрыть наиболее используемые приложения",
+                ],
+            ),
+            (
+                "Подсказки и предложения",
+                &[
+                    "Customer Experience",
+                    "Spotlight",
+                    "Отключить предложение завершить настройку",
+                ],
+            ),
+            (
+                "Контекстное меню",
+                &[
+                    "Dual Boot в контекстном меню",
+                    "Очистка кэша ОЗУ в контекстном меню",
+                    "Очистка мусора в контекстном меню",
+                    "Схема питания в контекстном меню",
+                    "Задержка появления контекстного меню",
+                    "Классическое контекстное меню Windows 11",
+                    "Открыть командную строку в папке",
+                    "Получить SHA-256 в контекстном меню",
+                    "Копировать изображение в буфер обмена",
+                    "Открывать .nfo в Блокноте",
+                    "Стать владельцем и получить полный доступ",
+                ],
+            ),
+            (
+                "Запуск и экран блокировки",
+                &["Ускорить запуск Windows", "Экран блокировки"],
+            ),
+            (
+                "Устройства ввода",
+                &[
+                    "Залипание клавиш",
+                    "Переключение раскладки по Ctrl+Shift",
+                    "Включать NumLock при загрузке",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Приватность",
+        &[
+            (
+                "Диагностика и отчеты Windows",
+                &[
+                    "Службы телеметрии",
+                    "Отключить телеметрию NVIDIA",
+                    "CEIP/SQM",
+                    "Телеметрия влияния приложения",
+                    "Телеметрия в политике сбора данных",
+                    "Телеметрия лицензии",
+                    "Отчет об ошибках Windows (WER)",
+                    "Inventory Collector",
+                    "Отключить службу сбора журнала событий (Wecsvc)",
+                ],
+            ),
+            (
+                "Dev-инструменты и CLI",
+                &["Телеметрия Dot Net", "Телеметрия PowerShell"],
+            ),
+            (
+                "Планировщик и фоновые задания",
+                &[
+                    "Телеметрия веб-камеры",
+                    "Задача оценки совместимости Microsoft Compatibility Appraiser",
+                    "Обновление данных CEIP",
+                    "Напоминание о приложениях для улучшения производительности",
+                    "Задачи CEIP",
+                    "Обратная связь Windows и диагностика",
+                    "Отключить телеметрию Microsoft Office",
+                    "Отключить фоновое обновление синтеза речи",
+                ],
+            ),
+            (
+                "Реклама, поиск и ассистенты",
+                &[
+                    "Отключить рекламный идентификатор и рекламу",
+                    "Отключить эксперименты Microsoft",
+                    "Отключить Cortana",
+                    "Доступ сайтов к списку языков",
+                ],
+            ),
+            (
+                "Системная приватность",
+                &[
+                    "Поставщик местоположения Windows",
+                    "Синхронизация в облаке",
+                    "Отказ от согласия на конфиденциальность Windows",
+                    "Отслеживание недавно открытых документов",
+                    "Запись действий",
+                    "Лента активности",
+                    "Сбор текстовых сообщений и рукописного ввода",
+                    "Обратная связь при вводе",
+                ],
+            ),
+            (
+                "Разрешения приложений",
+                &[
+                    "Доступ приложений к местоположению",
+                    "Доступ приложений к информации об учетной записи",
+                    "Доступ приложений к данным о движении",
+                    "Доступ приложений к телефону",
+                    "Доступ приложений к доверенным устройствам",
+                    "Доступ приложений к синхронизации с устройствами",
+                    "Доступ приложений к диагностической информации о других приложениях",
+                    "Доступ приложений к контактам",
+                    "Доступ приложений к календарю",
+                    "Доступ приложений к журналу вызовов",
+                    "Доступ приложений к электронной почте",
+                    "Доступ приложений к задачам",
+                    "Доступ приложений к сообщениям",
+                    "Доступ приложений к радио",
+                    "Доступ приложений к устройствам Bluetooth",
+                    "Доступ приложений к папке \"Документы\"",
+                    "Доступ приложений к папке \"Изображения\"",
+                    "Доступ приложений к папке \"Видео\"",
+                    "Доступ приложений к другой файловой системе",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Безопасность",
+        &[
+            (
+                "Базовая защита Windows",
+                &["AMSI", "Запретить автозапуск съёмных носителей"],
+            ),
+            (
+                "Контроль учётных записей (UAC)",
+                &["Отключить UAC (Контроль учётных записей)"],
+            ),
+            (
+                "Защитник Windows и SmartScreen",
+                &["Отключить SmartScreen", "Отключение дефендера Windows"],
+            ),
+            (
+                "Шифрование и CPU-митигации",
+                &["Автошифрование", "Spectre v2"],
+            ),
+            ("Сеть, фильтры и DRM", &["HDCP"]),
+        ],
+    ),
+    (
+        "Задачи",
+        &[
+            (
+                "Системные задачи",
+                &[
+                    "Задачи Windows Insider (Flighting)",
+                    "Карты и локация",
+                    "Мобильная сеть",
+                ],
+            ),
+            (
+                "Диагностика и анализ",
+                &[
+                    "Авто-определение прокси",
+                    "Авто-проверка производительности",
+                    "Задачи для анализа",
+                    "Задачи для диагностики",
+                ],
+            ),
+            (
+                "Обслуживание и обновление",
+                &[
+                    "Установка и удаление языков",
+                    "Microsoft Store",
+                    "Задачи, связанные с HDD",
+                ],
+            ),
+            (
+                "Сеть и корпоративные функции",
+                &[
+                    "Синхронизация Microsoft",
+                    "Удалённое управление",
+                    "Обновление политики",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Разное",
+        &[
+            (
+                "Сеть и мультимедиа",
+                &["NetworkThrottlingIndex", "SystemResponsiveness"],
+            ),
+            ("Процессор и память", &["TSX", "LargeSystemCache"]),
+            (
+                "Питание и устройства ввода",
+                &[
+                    "Power Throttling",
+                    "Отключить файл гибернации",
+                    "Акселерация мыши",
+                    "MouseDataQueueSize",
+                    "KeyboardDataQueueSize",
+                ],
+            ),
+            (
+                "Загрузка и безопасность",
+                &["Windows Platform Binary Table", "Классическое меню загрузки по F8"],
+            ),
+        ],
+    ),
 ];
 
-/// Заголовки групп внутри категории «Кастомизация» (как в BoosterX).
-const CUSTOM_GROUPS: &[(&str, &str)] = &[("Контекстное меню", "Dual Boot в контекстном меню")];
+/// Позиция твика в раскладке: (порядок категории, порядок внутри категории).
+/// Карта строится один раз и переиспользуется между кадрами.
+fn tweak_layout_order() -> &'static HashMap<&'static str, (usize, usize)> {
+    static ORDER: OnceLock<HashMap<&'static str, (usize, usize)>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let mut map = HashMap::new();
+        for (cat, groups) in CATEGORY_LAYOUT {
+            let cat_rank = TWEAK_CATS
+                .iter()
+                .position(|(c, _)| c == cat)
+                .unwrap_or(usize::MAX);
+            let mut idx = 0usize;
+            for (_, titles) in *groups {
+                for title in *titles {
+                    map.insert(*title, (cat_rank, idx));
+                    idx += 1;
+                }
+            }
+        }
+        map
+    })
+}
 
-/// Заголовки групп внутри категории «Приватность» (как в BoosterX).
-const PRIVACY_GROUPS: &[(&str, &str)] = &[
-    ("Диагностика и отчеты Windows", "Службы телеметрии"),
-    ("Dev-инструменты и CLI", "Телеметрия Dot Net"),
-    ("Планировщик и фоновые задания", "Телеметрия веб-камеры"),
-    ("Системная приватность", "Поставщик местоположения Windows"),
-    ("Разрешения приложений", "Доступ приложений к местоположению"),
-];
-
-/// Заголовки групп внутри категории «Безопасность» (как в BoosterX).
-const SECURITY_GROUPS: &[(&str, &str)] = &[
-    ("Базовая защита Windows", "AMSI"),
-    ("Усиление защиты (VBS/UAC)", "Автошифрование"),
-    ("Микрокод и CPU-митигации", "Spectre v2"),
-    ("Сеть, фильтры и DRM", "HDCP"),
-    ("Защитник Windows", "Отключение дефендера Windows"),
-];
-
-/// Заголовки групп внутри категории «Разное».
-const MISC_GROUPS: &[(&str, &str)] = &[
-    ("Сеть и мультимедиа", "NetworkThrottlingIndex"),
-    ("Процессор и память", "TSX"),
-    ("Питание и устройства ввода", "Power Throttling"),
-    ("Безопасность загрузки", "Windows Platform Binary Table"),
-];
-
-/// Заголовки групп внутри категории «Задачи».
-const TASK_GROUPS: &[(&str, &str)] = &[
-    ("Системные задачи", "Задачи Windows Insider (Flighting)"),
-    ("Диагностика и анализ", "Авто-определение прокси"),
-    ("Сеть и корпоративные функции", "Удалённое управление"),
-    ("Обслуживание системы", "Задачи, связанные с HDD"),
-];
+fn tweak_layout_groups(cat: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    CATEGORY_LAYOUT
+        .iter()
+        .find(|(c, _)| *c == cat)
+        .map(|(_, groups)| *groups)
+        .unwrap_or(&[])
+}
 
 /// Заголовок группы карточек внутри категории «Базовое».
 fn group_heading(ui: &mut Ui, text: &str) {
@@ -1310,6 +1918,209 @@ fn change_needs_reboot(t: &'static tweaks::Tweak, _change: PendingChange) -> boo
     t.needs_reboot
 }
 
+/// Группа твика в раскладке категорий (для подписи в окне применения).
+fn tweak_group_title(title: &str) -> Option<&'static str> {
+    for (_, groups) in CATEGORY_LAYOUT {
+        for (heading, titles) in *groups {
+            if titles.contains(&title) {
+                return Some(*heading);
+            }
+        }
+    }
+    None
+}
+
+fn apply_stat_card(ui: &mut Ui, value: &str, label: &str, color: Color32) {
+    Frame::new()
+        .fill(Color32::from_rgb(26, 30, 42))
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(value).font(font_bold(17.0)).color(color));
+            ui.add(egui::Label::new(RichText::new(label).size(10.5).color(MUTED)).truncate());
+        });
+}
+
+fn restore_point_card(ui: &mut Ui, status: &RestoreStatus) {
+    let (icon_color, subtitle, badge_text, badge_color) = match status {
+        RestoreStatus::Pending => (
+            ACCENT_LIGHT,
+            "Ожидает создания…",
+            "Ожидает",
+            MUTED,
+        ),
+        RestoreStatus::Running => (ACCENT_LIGHT, "Создаётся…", "Создаётся", ACCENT_LIGHT),
+        RestoreStatus::Done => (
+            GREEN,
+            "Создана — можно откатить систему при необходимости",
+            "Создана",
+            GREEN,
+        ),
+        RestoreStatus::Failed(_) => (
+            YELLOW,
+            "Не создана — изменения применяются без неё",
+            "Не создана",
+            YELLOW,
+        ),
+    };
+    let glyph = match status {
+        RestoreStatus::Done => regular::SHIELD_CHECK,
+        RestoreStatus::Failed(_) => regular::WARNING,
+        RestoreStatus::Pending | RestoreStatus::Running => regular::CLOCK_COUNTER_CLOCKWISE,
+    };
+    Frame::new()
+        .fill(Color32::from_rgb(26, 30, 42))
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (irect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(irect, CornerRadius::same(9), tint(icon_color, 30));
+                if matches!(status, RestoreStatus::Pending | RestoreStatus::Running) {
+                    ui.put(irect.shrink(8.0), egui::Spinner::new().size(16.0));
+                } else {
+                    ui.painter().text(
+                        irect.center(),
+                        Align2::CENTER_CENTER,
+                        glyph,
+                        widgets::icon_font(17.0),
+                        icon_color,
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Точка восстановления Windows")
+                            .font(font_bold(13.0))
+                            .color(TEXT),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(subtitle).size(11.5).color(MUTED)).wrap(),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    badge(ui, badge_text, badge_color);
+                });
+            });
+            if let RestoreStatus::Failed(e) = status {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(e).size(11.0).color(MUTED)).wrap());
+            }
+        });
+}
+
+fn apply_item_row(ui: &mut Ui, item: &ApplyItem, finished: bool) {
+    let running = matches!(item.status, ApplyStatus::Running);
+    let failed = matches!(item.status, ApplyStatus::Failed(_));
+    let skipped = finished && matches!(item.status, ApplyStatus::Waiting);
+    let (bg, stroke_col) = if running {
+        (tint(ACCENT, 28), ACCENT)
+    } else if failed {
+        (Color32::from_rgb(38, 24, 28), Color32::from_rgb(92, 40, 48))
+    } else {
+        (Color32::from_rgb(24, 27, 34), LINE)
+    };
+    let frame_resp = Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, stroke_col))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (irect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                match &item.status {
+                    ApplyStatus::Waiting => {
+                        ui.painter().text(
+                            irect.center(),
+                            Align2::CENTER_CENTER,
+                            if skipped {
+                                regular::MINUS_CIRCLE
+                            } else {
+                                regular::CIRCLE
+                            },
+                            widgets::icon_font(14.0),
+                            MUTED,
+                        );
+                    }
+                    ApplyStatus::Running => {
+                        ui.put(irect.shrink(2.0), egui::Spinner::new().size(14.0));
+                    }
+                    ApplyStatus::Done => {
+                        ui.painter().text(
+                            irect.center(),
+                            Align2::CENTER_CENTER,
+                            regular::CHECK_CIRCLE,
+                            widgets::icon_font(15.0),
+                            GREEN,
+                        );
+                    }
+                    ApplyStatus::Failed(_) => {
+                        ui.painter().text(
+                            irect.center(),
+                            Align2::CENTER_CENTER,
+                            regular::X_CIRCLE,
+                            widgets::icon_font(15.0),
+                            RED,
+                        );
+                    }
+                }
+                let action = if skipped {
+                    "Пропущено".to_string()
+                } else {
+                    apply_action_text(item.tweak, item.change)
+                };
+                let action_col = match item.status {
+                    ApplyStatus::Running => ACCENT_LIGHT,
+                    ApplyStatus::Failed(_) => RED,
+                    _ => MUTED,
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    badge(ui, &action, action_col);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(item.tweak.title)
+                                    .font(font_bold(13.0))
+                                    .color(if skipped { MUTED } else { TEXT }),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            });
+            let subtitle = match tweak_group_title(item.tweak.title) {
+                Some(group) => format!("{} · {}", item.tweak.primary_cat(), group),
+                None => item.tweak.primary_cat().to_string(),
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(26.0);
+                ui.add(egui::Label::new(RichText::new(subtitle).size(11.0).color(MUTED)).truncate());
+            });
+            if let ApplyStatus::Failed(e) = &item.status {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Ошибка: {}", e))
+                            .size(11.5)
+                            .color(RED),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+    if running {
+        ui.scroll_to_rect(frame_resp.response.rect, Some(Align::Center));
+    }
+}
+
 /// Развёрнутая карточка твика подробных категорий («Базовое», «Кастомизация»):
 /// шапка с иконкой, названием, кареткой и предупреждением; статус и тумблер
 /// (или выпадающий список); описание; чип «Подробное описание» со ссылкой;
@@ -1380,11 +2191,11 @@ fn basic_tweak_card(
                     if t.warn {
                         job.append("  ", 0.0, text_fmt(TEXT, false));
                         job.append(
-                            regular::WARNING,
+                            "!",
                             0.0,
                             egui::TextFormat {
-                                font_id: widgets::icon_font(15.0),
-                                color: YELLOW,
+                                font_id: font_bold(17.0),
+                                color: RED,
                                 ..Default::default()
                             },
                         );
@@ -1424,7 +2235,10 @@ fn basic_tweak_card(
                         None if active => (t.status_text(on), ACCENT_BLUE),
                         None => (t.status_text(on), RED),
                     };
-                    ui.label(RichText::new(txt).font(font_bold(12.5)).color(col));
+                    let status_resp = ui.label(RichText::new(txt).font(font_bold(12.5)).color(col));
+                    if on.is_none() && pending.is_none() {
+                        status_resp.on_hover_text(t.unavailable_hint());
+                    }
                 }
                 tweaks::TweakKind::Choice {
                     options,
@@ -1586,10 +2400,29 @@ fn compact_tweak_card(
                         );
                     });
                 }
-                ui.add(
-                    egui::Label::new(RichText::new(t.title).font(font_bold(15.5)).color(TEXT))
-                        .wrap(),
+                let mut title_job = egui::text::LayoutJob::default();
+                title_job.append(
+                    t.title,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font_bold(15.5),
+                        color: TEXT,
+                        ..Default::default()
+                    },
                 );
+                if t.warn {
+                    title_job.append("  ", 0.0, egui::TextFormat::default());
+                    title_job.append(
+                        "!",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_bold(17.0),
+                            color: RED,
+                            ..Default::default()
+                        },
+                    );
+                }
+                ui.add(egui::Label::new(title_job).wrap());
                 ui.add(egui::Label::new(RichText::new(t.desc).size(12.5).color(MUTED)).wrap());
                 if !t.note.is_empty() {
                     ui.label(RichText::new(format!("• {}", t.note)).size(11.5).color(YELLOW));
@@ -1616,10 +2449,13 @@ fn compact_tweak_card(
                     None => match on {
                         Some(true) => ("Активно", GREEN),
                         Some(false) => ("Выключено", MUTED),
-                        None => ("Недоступно", RED),
+                        None => (t.status_text(None), RED),
                     },
                 };
-                ui.label(RichText::new(txt).size(11.5).color(col));
+                let status_resp = ui.label(RichText::new(txt).size(11.5).color(col));
+                if on.is_none() && pending.is_none() {
+                    status_resp.on_hover_text(t.unavailable_hint());
+                }
             });
         });
     });
@@ -2438,7 +3274,7 @@ fn add_game_tile(ui: &mut Ui, w: f32, h: f32) -> egui::Response {
     p.text(
         Pos2::new(rect.center().x, rect.center().y + 50.0),
         Align2::CENTER_CENTER,
-        "Своя игра и cfg-файл",
+        "Своя игра: конфиг и .exe",
         FontId::proportional(11.5),
         MUTED,
     );
@@ -2461,6 +3297,8 @@ impl App {
         );
         let mut app = App {
             page: Page::Home,
+            ctx: cc.egui_ctx.clone(),
+            tray: tray::TrayHandle::spawn(cc.egui_ctx.clone()),
             logo_tex,
             sidebar_open: false,
             tx: tx.clone(),
@@ -2485,8 +3323,15 @@ impl App {
             startup_busy: false,
             last_live: now,
             last_slow: now,
+            last_system_slow: now,
+            cleanup_sizes: None,
+            cleanup_sizes_seq: 0,
             prev_cpu: HashMap::new(),
-            tweak_rows: Vec::new(),
+            tweak_rows: tweaks::TWEAKS
+                .iter()
+                .map(|t| TweakRow { t, on: None })
+                .collect(),
+            tweaks_reload_seq: 0,
             pending_tweaks: HashMap::new(),
             apply_job: None,
             tweak_cat: Some("Базовое"),
@@ -2504,6 +3349,9 @@ impl App {
             boost_busy: false,
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             ram_history: VecDeque::with_capacity(HISTORY_LEN),
+            gpu_history: VecDeque::with_capacity(HISTORY_LEN),
+            home_update_open: false,
+            home_sensors_open: false,
             update: UpdateUi::default(),
             power: PowerUi::default(),
             games: GamesUi::new(),
@@ -2513,19 +3361,18 @@ impl App {
             fix_view: FixView::Possible,
             fix_expanded: HashSet::new(),
         };
+        tweaks::migrate_legacy_ctx_menu();
         app.reload_tweaks();
-        app.spawn_power_schemes();
         app.spawn_system(true);
+        app.spawn_cleanup_sizes();
         app.proc_busy = true;
         app.spawn_processes();
         app.svc_busy = true;
         app.spawn_services();
         app.startup_busy = true;
         app.spawn_startup();
-        app.apps_busy = true;
-        app.spawn_apps();
-        app.cleanup_busy = true;
-        app.spawn_cleanup_scan();
+        // Тяжёлые сканирования «Выпиливания» и «Очистки» запускаются при открытии
+        // раздела «Инструменты», чтобы не тормозить запуск приложения.
 
         // Убираем exe предыдущей версии, оставшийся после обновления.
         update::cleanup_old_files();
@@ -2554,14 +3401,24 @@ impl App {
         self.toast = Some((text.into(), Instant::now(), err));
     }
 
+    /// Перечитывает состояния всех твиков в фоне: часть проверок обращается к задачам
+    /// планировщика и BCD, поэтому синхронный вызов заметно подтормаживал UI.
     fn reload_tweaks(&mut self) {
-        self.tweak_rows = tweaks::TWEAKS
-            .iter()
-            .map(|t| TweakRow {
-                t,
-                on: tweaks::read_state(t),
-            })
-            .collect();
+        self.tweaks_reload_seq = self.tweaks_reload_seq.wrapping_add(1);
+        let seq = self.tweaks_reload_seq;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let rows: Vec<TweakRow> = tweaks::TWEAKS
+                .iter()
+                .map(|t| TweakRow {
+                    t,
+                    on: tweaks::read_state(t),
+                })
+                .collect();
+            let _ = tx.send(Msg::Tweaks(seq, rows));
+            ctx.request_repaint();
+        });
     }
 
     fn score(&self) -> (u32, usize, usize) {
@@ -2573,78 +3430,128 @@ impl App {
 
     fn spawn_system(&self, slow: bool) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         let prev = self.sysinfo.clone();
         thread::spawn(move || {
             let info = sys::collect_system(slow, prev.as_ref());
             let _ = tx.send(Msg::System(info));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Фоновый подсчёт размеров TEMP и кэшей шейдеров для «Главной».
+    fn spawn_cleanup_sizes(&mut self) {
+        self.cleanup_sizes_seq = self.cleanup_sizes_seq.wrapping_add(1);
+        let seq = self.cleanup_sizes_seq;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let (temp_mb, d3d_mb, nv_mb) = sys::collect_cleanup_sizes();
+            let _ = tx.send(Msg::CleanupSizes(seq, temp_mb, d3d_mb, nv_mb));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_processes(&self) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let list = sys::collect_processes();
             let _ = tx.send(Msg::Processes(list));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_services(&self) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let list = sys::collect_services();
             let _ = tx.send(Msg::Services(list));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_startup(&self) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let list = sys::collect_startup();
             let _ = tx.send(Msg::Startup(list));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_apps(&self) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let list = uninstall::collect_apps();
             let _ = tx.send(Msg::Apps(list));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_cleanup_scan(&self) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let scan = cleanup::scan_all();
             let _ = tx.send(Msg::CleanupScan(scan));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_cleanup_job(&self, ids: Vec<&'static str>, label: String) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let report = cleanup::clean(&ids, &label);
             let _ = tx.send(Msg::CleanupDone(report));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_fixes_scan(&self) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let list = fixes::scan();
             let _ = tx.send(Msg::FixesScan(list));
+            ctx.request_repaint();
         });
     }
 
     fn spawn_fix_apply(&mut self, id: &'static str) {
         self.fix_busy = Some(id);
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let result = match fixes::find(id) {
                 Some(def) => def.run_apply(),
                 None => Err("исправление не найдено".into()),
             };
             let _ = tx.send(Msg::FixDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_games_scan(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let mut list = games_scan::detect_games();
+            // Поиск конфига по exe может обходить профиль и папку игры —
+            // делаем это в фоне, а не в UI-потоке при обработке результата.
+            for det in &mut list {
+                if det.config.trim().is_empty() && !det.exe.trim().is_empty() {
+                    if let Some(cfg) = games_scan::find_config_for_exe(&det.exe) {
+                        det.config = cfg.display().to_string();
+                    }
+                }
+            }
+            let _ = tx.send(Msg::GamesScan(list));
+            ctx.request_repaint();
         });
     }
 
@@ -2660,11 +3567,13 @@ impl App {
         self.startup_busy = true;
         self.spawn_startup();
         self.spawn_system(true);
+        self.spawn_cleanup_sizes();
         if !self.cleanup_busy && self.cleanup_running.is_none() {
             self.cleanup_busy = true;
             self.spawn_cleanup_scan();
         }
         self.last_slow = Instant::now();
+        self.last_system_slow = self.last_slow;
         self.reload_tweaks();
     }
 
@@ -2672,13 +3581,12 @@ impl App {
 
     fn refresh_games_running(&mut self) {
         self.games.last_running_check = Instant::now();
-        self.games.running = self
-            .games
-            .selected_game
-            .as_deref()
-            .and_then(games::builtin_game)
-            .map(|def| games::processes_running(def.processes))
-            .unwrap_or(false);
+        let Some(game_id) = self.games.selected_game.clone() else {
+            self.games.running = false;
+            return;
+        };
+        let custom = self.game_custom(&game_id);
+        self.games.running = games::game_running(&game_id, custom.as_ref());
     }
 
     fn game_custom(&self, game_id: &str) -> Option<games::CustomGame> {
@@ -2711,6 +3619,29 @@ impl App {
         self.games.save_dialog = false;
         self.games.save_error = None;
         self.games.path_dialog = false;
+        // Если у своей игры указан только exe, а конфиг ещё не указан —
+        // пробуем найти его автоматически.
+        let exe_for_lookup = self
+            .games
+            .store
+            .custom_games
+            .iter()
+            .find(|g| g.id == game_id && g.path.trim().is_empty() && !g.exe.trim().is_empty())
+            .map(|g| g.exe.clone());
+        if let Some(exe) = exe_for_lookup {
+            if let Some(cfg) = games_scan::find_config_for_exe(&exe) {
+                if let Some(g) = self
+                    .games
+                    .store
+                    .custom_games
+                    .iter_mut()
+                    .find(|g| g.id == game_id)
+                {
+                    g.path = cfg.display().to_string();
+                }
+                let _ = games::save_store(&self.games.store);
+            }
+        }
         let presets = games::all_presets(&self.games.store, game_id);
         if let Some(first) = presets.first() {
             let id = first.id.clone();
@@ -2786,18 +3717,17 @@ impl App {
         self.games.add_dialog = true;
         self.games.add_name.clear();
         self.games.add_path.clear();
+        self.games.add_exe.clear();
         self.games.add_error = None;
     }
 
     fn apply_game_configs(&mut self, game_id: &str) {
-        if let Some(def) = games::builtin_game(game_id) {
-            if games::processes_running(def.processes) {
-                self.games.running = true;
-                self.set_toast("Игра запущена — закройте её перед применением настроек", true);
-                return;
-            }
-        }
         let custom = self.game_custom(game_id);
+        if games::game_running(game_id, custom.as_ref()) {
+            self.games.running = true;
+            self.set_toast("Игра запущена — закройте её перед применением настроек", true);
+            return;
+        }
         let targets = games::resolve_targets(game_id, custom.as_ref(), &self.games.store);
         if !games::targets_found(&targets) {
             self.set_toast("Конфиг игры не найден — укажите путь", true);
@@ -2840,13 +3770,14 @@ impl App {
             self.refresh_games_running();
         }
         let mut add_clicked = false;
-        let mut rescan_clicked = false;
+        let mut scan_clicked = false;
+        let scanning = self.games.scanning;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Игры").font(font_bold(25.0)).color(TEXT));
                 ui.add_space(1.0);
                 ui.label(
-                    RichText::new("Пресеты, свои cfg и настройки графики")
+                    RichText::new("Пресеты, свои cfg, запуск игр и настройки графики")
                         .size(12.5)
                         .color(MUTED),
                 );
@@ -2880,25 +3811,34 @@ impl App {
                         self.games.active_file_key.clear();
                     }
                 }
-                let rescan_btn = egui::Button::new(
-                    RichText::new(format!("{}  Найти конфиги", regular::ARROWS_CLOCKWISE))
-                        .size(13.0)
-                        .color(TEXT),
+                let scan_btn = egui::Button::new(
+                    RichText::new(if scanning {
+                        format!("{}  Сканирование…", regular::MAGNIFYING_GLASS)
+                    } else {
+                        format!("{}  Просканировать", regular::MAGNIFYING_GLASS)
+                    })
+                    .size(13.0)
+                    .color(if scanning { MUTED } else { TEXT }),
                 )
                 .fill(CARD)
                 .stroke(Stroke::new(1.0, LINE))
                 .corner_radius(CornerRadius::same(9));
-                if ui.add(rescan_btn).clicked() {
-                    rescan_clicked = true;
+                if ui
+                    .add_enabled(!scanning, scan_btn)
+                    .on_hover_text(
+                        "Найти игры на компьютере (Steam, Epic, GOG, реестр, папки Games) и добавить их автоматически",
+                    )
+                    .clicked()
+                {
+                    scan_clicked = true;
                 }
             });
         });
         ui.add_space(12.0);
-        if rescan_clicked {
-            self.games.last_running_check = Instant::now()
-                .checked_sub(Duration::from_secs(5))
-                .unwrap_or_else(Instant::now);
-            self.set_toast("Конфиги игр проверены", false);
+        if scan_clicked {
+            self.games.scanning = true;
+            self.spawn_games_scan();
+            self.set_toast("Сканирование игр на компьютере…", false);
         }
         if add_clicked {
             self.open_add_game_dialog();
@@ -2925,13 +3865,12 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
                     for def in games::BUILTIN_GAMES {
-                        let targets = games::resolve_targets(def.id, None, store);
-                        let found = games::targets_found(&targets);
-                        let presets_count = games::all_presets(store, def.id).len();
+                        let found = games::config_found(def.id, None, store);
+                        let presets_count = games::preset_count(store, def.id);
                         let status = if found {
-                            "Конфиг найден".to_string()
+                            "Конфиг найден"
                         } else {
-                            "Конфиг не найден".to_string()
+                            "Конфиг не найден"
                         };
                         let presets_label = format!("Пресетов: {}", presets_count);
                         if game_tile(
@@ -2942,7 +3881,7 @@ impl App {
                             def.subtitle,
                             def.icon,
                             def.accent,
-                            &status,
+                            status,
                             found,
                             &presets_label,
                         )
@@ -2952,15 +3891,14 @@ impl App {
                         }
                     }
                     for g in &store.custom_games {
-                        let targets = games::resolve_targets(&g.id, Some(g), store);
-                        let found = games::targets_found(&targets);
-                        let presets_count = games::all_presets(store, &g.id).len();
+                        let found = games::config_found(&g.id, Some(g), store);
+                        let presets_count = games::preset_count(store, &g.id);
                         let status = if g.path.trim().is_empty() {
-                            "Путь не указан".to_string()
+                            "Путь не указан"
                         } else if found {
-                            "Конфиг найден".to_string()
+                            "Конфиг найден"
                         } else {
-                            "Конфиг не найден".to_string()
+                            "Конфиг не найден"
                         };
                         let presets_label = format!("Пресетов: {}", presets_count);
                         if game_tile(
@@ -2971,7 +3909,7 @@ impl App {
                             "Своя игра",
                             regular::GAME_CONTROLLER,
                             (56, 189, 248),
-                            &status,
+                            status,
                             found,
                             &presets_label,
                         )
@@ -3011,10 +3949,13 @@ impl App {
         let targets = self.game_targets(&game_id);
         let found = games::targets_found(&targets);
         let running = self.games.running;
-        let presets = games::all_presets(&self.games.store, &game_id);
-        let backup_cnt = games::backup_count(&game_id);
-        let latest_bk = games::latest_backup_name(&game_id);
+        let exe = games::game_exe(&game_id, custom.as_ref(), &self.games.store);
+        let exe_ok = !exe.trim().is_empty() && std::path::Path::new(exe.trim()).is_file();
+        let presets = games::preset_summaries(&self.games.store, &game_id);
+        let (backup_cnt, latest_bk) = games::backup_info(&game_id);
 
+        let mut launch_clicked = false;
+        let mut autofind_clicked = false;
         let mut path_clicked = false;
         let mut open_dir_clicked = false;
         let mut delete_game_clicked = false;
@@ -3052,18 +3993,41 @@ impl App {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if custom.is_some() {
-                    let del = egui::Button::new(
-                        RichText::new(format!("{}  Удалить игру", regular::TRASH))
-                            .size(12.5)
-                            .color(RED),
+                if exe_ok {
+                    let launch_btn = egui::Button::new(
+                        RichText::new(format!("{}  Запустить", regular::PLAY))
+                            .font(font_bold(12.5))
+                            .color(Color32::WHITE),
                     )
-                    .fill(Color32::from_rgb(38, 24, 28))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(92, 40, 48)))
+                    .fill(ACCENT)
+                    .stroke(Stroke::new(1.0, ACCENT_LIGHT))
                     .corner_radius(CornerRadius::same(9));
-                    if ui.add(del).clicked() {
-                        delete_game_clicked = true;
+                    let resp = ui
+                        .add_enabled_ui(!running, |ui| ui.add(launch_btn))
+                        .inner
+                        .on_hover_text(if running {
+                            "Игра уже запущена".to_string()
+                        } else {
+                            format!("Запустить: {}", exe.trim())
+                        });
+                    if resp.clicked() {
+                        launch_clicked = true;
                     }
+                }
+                let path_btn = egui::Button::new(
+                    RichText::new(format!("{}  Указать путь", regular::FOLDER_SIMPLE_PLUS))
+                        .size(12.5)
+                        .color(TEXT),
+                )
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(CornerRadius::same(9));
+                if ui
+                    .add(path_btn)
+                    .on_hover_text("Путь к конфигу и файлу запуска игры (.exe)")
+                    .clicked()
+                {
+                    path_clicked = true;
                 }
                 if found
                     || targets
@@ -3082,16 +4046,18 @@ impl App {
                         open_dir_clicked = true;
                     }
                 }
-                let path_btn = egui::Button::new(
-                    RichText::new(format!("{}  Указать путь", regular::FOLDER_SIMPLE_PLUS))
-                        .size(12.5)
-                        .color(TEXT),
-                )
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, LINE))
-                .corner_radius(CornerRadius::same(9));
-                if ui.add(path_btn).clicked() {
-                    path_clicked = true;
+                if custom.is_some() {
+                    let del = egui::Button::new(
+                        RichText::new(format!("{}  Удалить игру", regular::TRASH))
+                            .size(12.5)
+                            .color(RED),
+                    )
+                    .fill(Color32::from_rgb(38, 24, 28))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(92, 40, 48)))
+                    .corner_radius(CornerRadius::same(9));
+                    if ui.add(del).clicked() {
+                        delete_game_clicked = true;
+                    }
                 }
             });
         });
@@ -3167,12 +4133,36 @@ impl App {
                                 .color(YELLOW),
                         );
                         ui.label(
-                            RichText::new(
-                                "Конфиг не найден. Нажмите «Указать путь» и выберите папку или файл конфига — при применении файлы будут созданы.",
-                            )
+                            RichText::new(if exe_ok {
+                                "Конфиг не найден. MyBoost может найти его автоматически по файлу запуска или укажите путь вручную."
+                            } else {
+                                "Конфиг не найден. Нажмите «Указать путь» и выберите папку или файл конфига — при применении файлы будут созданы."
+                            })
                             .size(12.5)
                             .color(TEXT),
                         );
+                        if exe_ok {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let btn = egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  Найти конфиг",
+                                        regular::MAGNIFYING_GLASS
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT),
+                                )
+                                .fill(CARD)
+                                .stroke(Stroke::new(1.0, LINE))
+                                .corner_radius(CornerRadius::same(8));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_text("Найти файл конфига по указанному .exe")
+                                    .clicked()
+                                {
+                                    autofind_clicked = true;
+                                }
+                            });
+                        }
                     });
                 });
         }
@@ -3506,7 +4496,7 @@ impl App {
             if games::delete_user_preset(&mut self.games.store, &game_id, &id) {
                 let _ = games::save_store(&self.games.store);
                 if self.games.selected_preset.as_deref() == Some(id.as_str()) {
-                    let first = games::all_presets(&self.games.store, &game_id)
+                    let first = games::preset_summaries(&self.games.store, &game_id)
                         .first()
                         .map(|p| p.id.clone());
                     if let Some(first_id) = first {
@@ -3603,6 +4593,57 @@ impl App {
                 }
             }
         }
+        if autofind_clicked {
+            match games_scan::find_config_for_exe(&exe) {
+                Some(found_path) => {
+                    let path_str = found_path.display().to_string();
+                    if def.is_some() {
+                        if let Some(parent) = found_path.parent() {
+                            self.games
+                                .store
+                                .overrides
+                                .insert(game_id.clone(), parent.display().to_string());
+                        }
+                    } else if let Some(g) = self
+                        .games
+                        .store
+                        .custom_games
+                        .iter_mut()
+                        .find(|g| g.id == game_id)
+                    {
+                        g.path = path_str.clone();
+                    }
+                    match games::save_store(&self.games.store) {
+                        Ok(()) => {
+                            self.set_toast(format!("Конфиг найден: {}", path_str), false);
+                            self.open_game(&game_id);
+                        }
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                None => self.set_toast(
+                    "Конфиг по файлу запуска не найден — укажите путь вручную",
+                    true,
+                ),
+            }
+        }
+        if launch_clicked {
+            if games::game_running(&game_id, custom.as_ref()) {
+                self.games.running = true;
+                self.set_toast("Игра уже запущена", true);
+            } else {
+                match games::launch_game(&exe) {
+                    Ok(()) => {
+                        self.games.running = true;
+                        self.games.last_running_check = Instant::now()
+                            .checked_sub(Duration::from_secs(5))
+                            .unwrap_or_else(Instant::now);
+                        self.set_toast(format!("Запуск игры: {}", title), false);
+                    }
+                    Err(e) => self.set_toast(format!("Ошибка запуска: {}", e), true),
+                }
+            }
+        }
         if apply_clicked {
             self.apply_game_configs(&game_id);
         }
@@ -3623,6 +4664,7 @@ impl App {
                 custom.as_ref().map(|c| c.path.clone()).unwrap_or_default()
             };
             self.games.path_input = current;
+            self.games.path_exe_input = games::game_exe(&game_id, custom.as_ref(), &self.games.store);
             self.games.path_error = None;
             self.games.path_dialog = true;
         }
@@ -3640,6 +4682,7 @@ impl App {
         let mut close = false;
         let mut submit = false;
         let mut browse = false;
+        let mut browse_exe = false;
         {
             let st = &mut self.games;
             egui::Window::new("Добавить игру")
@@ -3680,6 +4723,31 @@ impl App {
                             browse = true;
                         }
                     });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Файл запуска игры (.exe, необязательно)")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 102.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.add_exe)
+                                .desired_width(w)
+                                .hint_text("C:\\...\\Game.exe"),
+                        );
+                        let browse_btn = egui::Button::new(
+                            RichText::new(format!("{}  Обзор…", regular::FOLDER_OPEN))
+                                .size(12.0)
+                                .color(TEXT),
+                        )
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(browse_btn).clicked() {
+                            browse_exe = true;
+                        }
+                    });
                     if let Some(err) = &st.add_error {
                         ui.add_space(6.0);
                         ui.label(RichText::new(err).size(12.0).color(RED));
@@ -3688,7 +4756,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "MyBoost запоминает путь к конфигу и перед каждым применением делает резервную копию. При добавлении игры её файлы не изменяются.",
+                                "MyBoost запоминает путь к конфигу и exe игры, перед каждым применением делает резервную копию. При добавлении игры её файлы не изменяются. Можно указать только exe — тогда игру можно будет запускать из MyBoost, а конфиг добавить позже.",
                             )
                             .size(11.5)
                             .color(MUTED),
@@ -3724,18 +4792,45 @@ impl App {
                 self.games.add_path = p.display().to_string();
             }
         }
+        if browse_exe {
+            if let Some(p) = games::pick_open_file(
+                "Выберите файл запуска игры",
+                "Программы (*.exe)",
+                "*.exe",
+            ) {
+                self.games.add_exe = p.display().to_string();
+                // Если конфиг ещё не указан — пробуем найти его по exe.
+                if self.games.add_path.trim().is_empty() {
+                    if let Some(cfg) = games_scan::find_config_for_exe(&self.games.add_exe) {
+                        self.games.add_path = cfg.display().to_string();
+                    }
+                }
+            }
+        }
         if close {
             self.games.add_dialog = false;
         }
         if submit {
             let name = self.games.add_name.clone();
-            let path = self.games.add_path.clone();
-            match games::add_custom_game(&mut self.games.store, &name, &path) {
+            let mut path = self.games.add_path.clone();
+            let exe = self.games.add_exe.clone();
+            let mut auto_found = false;
+            if path.trim().is_empty() && !exe.trim().is_empty() {
+                if let Some(cfg) = games_scan::find_config_for_exe(&exe) {
+                    path = cfg.display().to_string();
+                    auto_found = true;
+                }
+            }
+            match games::add_custom_game_with_exe(&mut self.games.store, &name, &path, &exe) {
                 Ok(game) => match games::save_store(&self.games.store) {
                     Ok(()) => {
                         self.games.add_dialog = false;
                         self.games.add_error = None;
-                        self.set_toast(format!("Игра добавлена: {}", game.name), false);
+                        let mut msg = format!("Игра добавлена: {}", game.name);
+                        if auto_found {
+                            msg.push_str(" · конфиг найден автоматически");
+                        }
+                        self.set_toast(msg, false);
                         self.open_game(&game.id);
                     }
                     Err(e) => self.games.add_error = Some(e),
@@ -3843,10 +4938,12 @@ impl App {
         let mut close = false;
         let mut save = false;
         let mut browse = false;
+        let mut browse_exe = false;
+        let mut autofind = false;
         let mut reset = false;
         {
             let st = &mut self.games;
-            egui::Window::new(format!("Путь к конфигу — {}", title))
+            egui::Window::new(format!("Путь к конфигу и запуску — {}", title))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -3904,6 +5001,50 @@ impl App {
                             }
                         });
                     }
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Файл запуска игры (.exe)")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 102.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.path_exe_input)
+                                .desired_width(w)
+                                .hint_text("C:\\...\\Game.exe"),
+                        );
+                        let browse_btn = egui::Button::new(
+                            RichText::new(format!("{}  Обзор…", regular::FOLDER_OPEN))
+                                .size(12.0)
+                                .color(TEXT),
+                        )
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(browse_btn).clicked() {
+                            browse_exe = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let find_btn = egui::Button::new(
+                        RichText::new(format!(
+                            "{}  Найти конфиг по exe",
+                            regular::MAGNIFYING_GLASS
+                        ))
+                        .size(12.0)
+                        .color(TEXT),
+                    )
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(CornerRadius::same(8));
+                    if ui
+                        .add(find_btn)
+                        .on_hover_text("Найти .ini/.cfg игры по файлу запуска")
+                        .clicked()
+                    {
+                        autofind = true;
+                    }
                     if let Some(err) = &st.path_error {
                         ui.add_space(6.0);
                         ui.label(RichText::new(err).size(12.0).color(RED));
@@ -3937,6 +5078,50 @@ impl App {
                 self.games.path_input = p.display().to_string();
             }
         }
+        if browse_exe {
+            if let Some(p) = games::pick_open_file(
+                "Выберите файл запуска игры",
+                "Программы (*.exe)",
+                "*.exe",
+            ) {
+                self.games.path_exe_input = p.display().to_string();
+                if self.games.path_input.trim().is_empty() {
+                    if let Some(cfg) = games_scan::find_config_for_exe(&self.games.path_exe_input) {
+                        self.games.path_input = if is_builtin {
+                            cfg.parent()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|| cfg.display().to_string())
+                        } else {
+                            cfg.display().to_string()
+                        };
+                    }
+                }
+            }
+        }
+        if autofind {
+            let exe_in = self.games.path_exe_input.trim().to_string();
+            if exe_in.is_empty() {
+                self.games.path_error =
+                    Some("Сначала укажите файл запуска игры (.exe)".to_string());
+            } else {
+                match games_scan::find_config_for_exe(&exe_in) {
+                    Some(cfg) => {
+                        self.games.path_input = if is_builtin {
+                            cfg.parent()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|| cfg.display().to_string())
+                        } else {
+                            cfg.display().to_string()
+                        };
+                        self.games.path_error = None;
+                    }
+                    None => {
+                        self.games.path_error =
+                            Some("Конфиг по файлу запуска не найден — укажите путь вручную".to_string());
+                    }
+                }
+            }
+        }
         if reset {
             self.games.store.overrides.remove(&game_id);
             let _ = games::save_store(&self.games.store);
@@ -3948,9 +5133,27 @@ impl App {
             self.games.path_error = None;
         }
         if save && !reset {
-            let val = self.games.path_input.trim().to_string();
+            let mut val = self.games.path_input.trim().to_string();
+            let exe_val = self.games.path_exe_input.trim().to_string();
             let mut error: Option<String> = None;
-            if is_builtin {
+            if !exe_val.is_empty() && !PathBuf::from(&exe_val).is_file() {
+                error = Some("Файл запуска игры не найден".to_string());
+            }
+            // Если конфиг не указан, но есть exe — пробуем найти конфиг автоматически.
+            let mut auto_found = false;
+            if error.is_none() && val.is_empty() && !exe_val.is_empty() {
+                if let Some(cfg) = games_scan::find_config_for_exe(&exe_val) {
+                    val = if is_builtin {
+                        cfg.parent()
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_else(|| cfg.display().to_string())
+                    } else {
+                        cfg.display().to_string()
+                    };
+                    auto_found = true;
+                }
+            }
+            if error.is_none() && is_builtin {
                 if val.is_empty() {
                     self.games.store.overrides.remove(&game_id);
                 } else {
@@ -3969,16 +5172,26 @@ impl App {
                             .insert(game_id.clone(), dir.display().to_string());
                     }
                 }
-            } else if val.is_empty() {
-                error = Some("Укажите путь к файлу конфига".to_string());
-            } else if let Some(g) = self
-                .games
-                .store
-                .custom_games
-                .iter_mut()
-                .find(|g| g.id == game_id)
-            {
-                g.path = val;
+                if error.is_none() {
+                    if exe_val.is_empty() {
+                        self.games.store.exes.remove(&game_id);
+                    } else {
+                        self.games.store.exes.insert(game_id.clone(), exe_val);
+                    }
+                }
+            } else if error.is_none() && val.is_empty() && exe_val.is_empty() {
+                error = Some("Укажите путь к файлу конфига или файл запуска игры".to_string());
+            } else if error.is_none() {
+                if let Some(g) = self
+                    .games
+                    .store
+                    .custom_games
+                    .iter_mut()
+                    .find(|g| g.id == game_id)
+                {
+                    g.path = val.clone();
+                    g.exe = exe_val;
+                }
             }
             if let Some(e) = error {
                 self.games.path_error = Some(e);
@@ -3987,7 +5200,13 @@ impl App {
                     Ok(()) => {
                         self.games.path_dialog = false;
                         self.games.path_error = None;
-                        self.set_toast("Путь сохранён", false);
+                        let msg = if auto_found {
+                            format!("Конфиг найден автоматически: {}", val)
+                        } else {
+                            "Путь сохранён".to_string()
+                        };
+                        self.open_game(&game_id);
+                        self.set_toast(msg, false);
                     }
                     Err(e) => self.games.path_error = Some(e),
                 }
@@ -4070,9 +5289,11 @@ impl App {
         self.update.checking = true;
         self.update.error = None;
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let res = update::check_for_update();
             let _ = tx.send(Msg::Update(update::UpdateEvent::Checked(res)));
+            ctx.request_repaint();
         });
     }
 
@@ -4108,15 +5329,19 @@ impl App {
         self.update.error = None;
         self.update.auto_install = true;
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let tx_progress = tx.clone();
+            let ctx_progress = ctx.clone();
             let res = update::download_update(&info, |downloaded, total| {
                 let _ = tx_progress.send(Msg::Update(update::UpdateEvent::Progress {
                     downloaded,
                     total,
                 }));
+                ctx_progress.request_repaint();
             });
             let _ = tx.send(Msg::Update(update::UpdateEvent::Downloaded(res)));
+            ctx.request_repaint();
         });
     }
 
@@ -4161,9 +5386,11 @@ impl App {
         }
         self.power.loading = true;
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let res = power::list_schemes();
             let _ = tx.send(Msg::PowerSchemes(res));
+            ctx.request_repaint();
         });
     }
 
@@ -4174,6 +5401,7 @@ impl App {
         }
         self.power.busy = true;
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let res = match &kind {
                 PowerActionKind::Select(guid, name) => power::set_active_scheme(guid)
@@ -4185,6 +5413,7 @@ impl App {
                     .map(|()| format!("Схема импортирована: {}", tpl.title)),
             };
             let _ = tx.send(Msg::PowerAction(res));
+            ctx.request_repaint();
         });
     }
 
@@ -4419,15 +5648,18 @@ impl App {
 
     fn spawn_service_action(&self, name: String, act: SvcAction) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let r = sys::service_action(&name, act);
             let _ = tx.send(Msg::Action(r));
+            ctx.request_repaint();
         });
     }
 
     /// Быстрая очистка всех трёх категорий с «Главной» (TEMP, D3DSCache, NVIDIA DXCache).
     fn spawn_cleanup_all(&self) {
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let mut freed = 0u64;
             let mut errs = 0u32;
@@ -4446,6 +5678,7 @@ impl App {
                 }
             );
             let _ = tx.send(Msg::Action(Ok(msg)));
+            ctx.request_repaint();
         });
     }
 
@@ -4458,6 +5691,7 @@ impl App {
         }
         self.boost_busy = true;
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             let report = tweaks::apply_boost_tweaks();
             let mut parts: Vec<String> = Vec::new();
@@ -4478,13 +5712,22 @@ impl App {
                 Err(format!("Система ускорена не полностью: {}", parts.join(" · ")))
             };
             let _ = tx.send(Msg::BoostDone(result));
+            ctx.request_repaint();
         });
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
+        let visible = ctx.input(|i| i.viewport().visible().unwrap_or(true));
+        let mut got_msg = false;
         while let Ok(m) = self.rx.try_recv() {
+            got_msg = true;
             match m {
-                Msg::System(info) => {
+                Msg::System(mut info) => {
+                    if let Some((temp_mb, d3d_mb, nv_mb)) = self.cleanup_sizes {
+                        info.temp_mb = temp_mb;
+                        info.d3d_mb = d3d_mb;
+                        info.nv_mb = nv_mb;
+                    }
                     let cpu = info.cpu_load_pct.clamp(0.0, 100.0) as f64;
                     let ram = if info.ram_total_mb > 0.0 {
                         (info.ram_used_mb / info.ram_total_mb * 100.0).clamp(0.0, 100.0)
@@ -4493,6 +5736,8 @@ impl App {
                     };
                     push_history(&mut self.cpu_history, cpu);
                     push_history(&mut self.ram_history, ram);
+                    let gpu = info.gpu_load_pct.clamp(0.0, 100.0) as f64;
+                    push_history(&mut self.gpu_history, gpu);
                     self.sysinfo = Some(info);
                 }
                 Msg::Processes(mut list) => {
@@ -4551,7 +5796,7 @@ impl App {
                     self.last_slow = Instant::now();
                 }
                 Msg::CleanupScan(scan) => {
-                    self.cleanup_scan = Some(scan);
+                    self.cleanup_scan = Some(Arc::new(scan));
                     self.cleanup_busy = false;
                 }
                 Msg::CleanupDone(report) => {
@@ -4575,7 +5820,18 @@ impl App {
                     self.cleanup_busy = true;
                     self.spawn_cleanup_scan();
                     self.spawn_system(true);
+                    self.spawn_cleanup_sizes();
                     self.last_slow = Instant::now();
+                }
+                Msg::CleanupSizes(seq, temp_mb, d3d_mb, nv_mb) => {
+                    if seq == self.cleanup_sizes_seq {
+                        self.cleanup_sizes = Some((temp_mb, d3d_mb, nv_mb));
+                        if let Some(info) = self.sysinfo.as_mut() {
+                            info.temp_mb = temp_mb;
+                            info.d3d_mb = d3d_mb;
+                            info.nv_mb = nv_mb;
+                        }
+                    }
                 }
                 Msg::ApplyEvent(ev) => {
                     match ev {
@@ -4756,17 +6012,147 @@ impl App {
                     self.last_slow = Instant::now();
                     ctx.request_repaint();
                 }
+                Msg::Tweaks(seq, rows) => {
+                    if seq == self.tweaks_reload_seq {
+                        self.tweak_rows = rows;
+                    }
+                }
+                Msg::GamesScan(list) => {
+                    self.games.scanning = false;
+                    let mut added = 0usize;
+                    let mut updated = 0usize;
+                    let mut changed = false;
+                    for det in &list {
+                        let name = det.name.trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let exe = det.exe.trim();
+                        let config = det.config.trim().to_string();
+                        // Встроенные игры не дублируем: запоминаем exe и путь к конфигу.
+                        if let Some(def) = games::builtin_by_title(name) {
+                            if !exe.is_empty() {
+                                let old = self
+                                    .games
+                                    .store
+                                    .exes
+                                    .get(def.id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if old != det.exe {
+                                    self.games
+                                        .store
+                                        .exes
+                                        .insert(def.id.to_string(), det.exe.clone());
+                                    changed = true;
+                                    updated += 1;
+                                }
+                            }
+                            if !config.is_empty() {
+                                let targets =
+                                    games::resolve_targets(def.id, None, &self.games.store);
+                                if !games::targets_found(&targets) {
+                                    if let Some(parent) =
+                                        std::path::Path::new(&config).parent()
+                                    {
+                                        self.games.store.overrides.insert(
+                                            def.id.to_string(),
+                                            parent.display().to_string(),
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let existing = self
+                            .games
+                            .store
+                            .custom_games
+                            .iter_mut()
+                            .find(|g| {
+                                (!exe.is_empty() && g.exe.trim().eq_ignore_ascii_case(exe))
+                                    || g.name.eq_ignore_ascii_case(name)
+                            });
+                        if let Some(g) = existing {
+                            let mut touched = false;
+                            if g.path.trim().is_empty() && !config.is_empty() {
+                                g.path = config;
+                                touched = true;
+                            }
+                            if g.exe.trim().is_empty() && !exe.is_empty() {
+                                g.exe = det.exe.clone();
+                                touched = true;
+                            }
+                            if touched {
+                                changed = true;
+                                updated += 1;
+                            }
+                            continue;
+                        }
+                        if games::add_custom_game_with_exe(
+                            &mut self.games.store,
+                            name,
+                            &config,
+                            &det.exe,
+                        )
+                        .is_ok()
+                        {
+                            added += 1;
+                            changed = true;
+                        }
+                    }
+                    let mut save_err: Option<String> = None;
+                    if changed {
+                        if let Err(e) = games::save_store(&self.games.store) {
+                            save_err = Some(e);
+                        }
+                    }
+                    if let Some(e) = save_err {
+                        self.set_toast(e, true);
+                    } else if added > 0 || updated > 0 {
+                        let mut parts: Vec<String> = Vec::new();
+                        if added > 0 {
+                            parts.push(format!("добавлено: {}", added));
+                        }
+                        if updated > 0 {
+                            parts.push(format!("обновлено: {}", updated));
+                        }
+                        self.set_toast(
+                            format!("Сканирование завершено · {}", parts.join(", ")),
+                            false,
+                        );
+                    } else {
+                        self.set_toast("Сканирование завершено: новых игр не найдено", false);
+                    }
+                    self.games.last_running_check = Instant::now()
+                        .checked_sub(Duration::from_secs(5))
+                        .unwrap_or_else(Instant::now);
+                    ctx.request_repaint();
+                }
             }
         }
+        if got_msg && visible {
+            ctx.request_repaint();
+        }
+        // В свёрнутом в трей окне не будим приложение по таймеру и не запускаем
+        // фоновые опросы — просыпаемся только по событиям трея/фоновых задач.
+        if !visible {
+            return;
+        }
         let now = Instant::now();
-        if !self.proc_busy && now.duration_since(self.last_live) >= Duration::from_secs(2) {
-            self.proc_busy = true;
-            self.spawn_processes();
+        if now.duration_since(self.last_live) >= Duration::from_secs(2) {
+            // Список процессов нужен только на «Главной» (счётчики) и в «Диспетчере».
+            // На остальных вкладках не тратим ресурсы на обход всех процессов.
+            let live_page = matches!(self.page, Page::Home | Page::Dispatcher);
+            if live_page && !self.proc_busy {
+                self.proc_busy = true;
+                self.spawn_processes();
+            }
             self.spawn_system(false);
             self.last_live = now;
         }
         if now.duration_since(self.last_slow) >= Duration::from_secs(30) {
-            self.spawn_system(true);
             if self.page == Page::Dispatcher {
                 if matches!(
                     self.dispatcher_tab,
@@ -4787,7 +6173,12 @@ impl App {
             }
             self.last_slow = now;
         }
-        ctx.request_repaint_after(Duration::from_millis(400));
+        if now.duration_since(self.last_system_slow) >= Duration::from_secs(120) {
+            self.spawn_system(true);
+            self.spawn_cleanup_sizes();
+            self.last_system_slow = now;
+        }
+        ctx.request_repaint_after(Duration::from_millis(1000));
     }
 
     // ---------- боковая панель ----------
@@ -4799,6 +6190,12 @@ impl App {
         self.page = page;
         if page == Page::Tweaks {
             self.reload_tweaks();
+            if self.power.schemes.is_empty()
+                && !self.power.loading
+                && self.power.load_error.is_none()
+            {
+                self.spawn_power_schemes();
+            }
         }
         if page == Page::Fixes && !self.fix_scan_busy && self.fix_busy.is_none() {
             self.fix_scan_busy = true;
@@ -4813,9 +6210,17 @@ impl App {
             self.svc_busy = true;
             self.spawn_services();
         }
-        if page == Page::Tools && self.cleanup_scan.is_none() && !self.cleanup_busy {
-            self.cleanup_busy = true;
-            self.spawn_cleanup_scan();
+        if matches!(page, Page::Home | Page::Dispatcher) {
+            // При возврате на вкладку со свежими процессами обновляем их сразу.
+            self.last_live = Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .unwrap_or_else(Instant::now);
+        }
+        if page == Page::Tools {
+            if self.cleanup_scan.is_none() && !self.cleanup_busy {
+                self.cleanup_busy = true;
+                self.spawn_cleanup_scan();
+            }
         }
     }
 
@@ -4955,10 +6360,11 @@ impl App {
 
     /// Плашка «Доступно обновление» вверху «Главной».
     fn update_banner(&mut self, ui: &mut Ui) {
-        let Some(info) = self.update.available().cloned() else {
+        let Some(info) = self.update.available() else {
             return;
         };
-        if self.update.banner_dismissed.as_deref() == Some(info.version.as_str()) {
+        let version = info.version.clone();
+        if self.update.banner_dismissed.as_deref() == Some(version.as_str()) {
             return;
         }
         let mut open_dialog = false;
@@ -5025,30 +6431,271 @@ impl App {
             self.open_update_dialog();
         }
         if dismiss {
-            self.update.banner_dismissed = Some(info.version);
+            self.update.banner_dismissed = Some(version);
+        }
+    }
+
+    /// Шапка «Главной»: такая же, как у остальных разделов, плюс значок обновлений
+    /// с раскрывающейся сводкой.
+    fn home_header(&mut self, ui: &mut Ui, title: &str, subtitle: &str) {
+        let mut refresh = false;
+        let mut toggle_update = false;
+        let mut bell_rect = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+        let update_available = self.update.available().is_some();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).font(font_bold(25.0)).color(TEXT));
+                ui.add_space(1.0);
+                ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let btn = egui::Button::new(
+                    RichText::new(format!("{}  Обновить", regular::ARROWS_CLOCKWISE))
+                        .size(13.0)
+                        .color(TEXT),
+                )
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(CornerRadius::same(9));
+                if ui.add(btn).clicked() {
+                    refresh = true;
+                }
+                ui.add_space(8.0);
+                let bell = egui::Button::new(
+                    RichText::new(regular::BELL)
+                        .font(widgets::icon_font(16.0))
+                        .color(TEXT),
+                )
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(CornerRadius::same(9));
+                let resp = ui.add_sized([34.0, 34.0], bell);
+                bell_rect = resp.rect;
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    toggle_update = true;
+                }
+                if update_available {
+                    let dot = Pos2::new(resp.rect.right() - 9.0, resp.rect.top() + 9.0);
+                    ui.painter().circle_filled(dot, 4.5, CARD);
+                    ui.painter().circle_filled(dot, 2.8, YELLOW);
+                }
+            });
+        });
+        if refresh {
+            self.refresh_all();
+            self.set_toast("Данные обновляются…", false);
+        }
+        if toggle_update {
+            self.home_update_open = !self.home_update_open;
+        }
+        if self.home_update_open {
+            let ctx = ui.ctx().clone();
+            self.home_update_popover(&ctx, bell_rect);
+        }
+        ui.add_space(12.0);
+    }
+
+    /// Небольшая сводка об обновлениях под значком в шапке «Главной».
+    fn home_update_popover(&mut self, ctx: &egui::Context, anchor: Rect) {
+        let pop_w = 322.0;
+        let pos = Pos2::new((anchor.right() - pop_w).max(12.0), anchor.bottom() + 10.0);
+        let version = env!("CARGO_PKG_VERSION");
+        let available = self.update.available().cloned();
+        let checking = self.update.checking;
+        let error = self.update.error.clone();
+        let mut open_center = false;
+
+        let area = egui::Area::new(egui::Id::unique("home_update_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(27, 31, 42))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(50, 56, 74)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(15, 14))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 10],
+                        blur: 30,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 30.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                icon_rect,
+                                CornerRadius::same(8),
+                                tint(ACCENT, 30),
+                            );
+                            ui.painter().text(
+                                icon_rect.center(),
+                                Align2::CENTER_CENTER,
+                                regular::BELL,
+                                widgets::icon_font(15.0),
+                                ACCENT_LIGHT,
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(
+                                    RichText::new("Обновления MyBoost")
+                                        .font(font_bold(13.5))
+                                        .color(TEXT),
+                                );
+                                ui.add_space(2.0);
+                                let sub = if let Some(info) = &available {
+                                    format!("Доступно обновление {}", info.version)
+                                } else if checking {
+                                    "Проверяем обновления…".to_string()
+                                } else if error.is_some() {
+                                    "Не удалось проверить обновления".to_string()
+                                } else {
+                                    format!("Установлена {} · проверено только что", version)
+                                };
+                                ui.label(RichText::new(sub).size(11.0).color(MUTED));
+                            });
+                        });
+                        ui.add_space(11.0);
+
+                        let note: String;
+                        let mut lines: Vec<String> = Vec::new();
+                        if let Some(info) = &available {
+                            note = "Что нового:".to_string();
+                            for raw in info.notes.lines() {
+                                let line = raw
+                                    .trim()
+                                    .trim_start_matches('#')
+                                    .trim_start_matches('-')
+                                    .trim_start_matches('*')
+                                    .trim();
+                                if !line.is_empty() {
+                                    lines.push(truncate_chars(line, 72));
+                                    if lines.len() >= 3 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if lines.is_empty() {
+                                lines.push(
+                                    "Откройте центр обновлений, чтобы установить обновление."
+                                        .to_string(),
+                                );
+                            }
+                        } else if checking {
+                            note = format!("Установлена версия {}.", version);
+                        } else if error.is_some() {
+                            note = "Проверьте подключение к сети и попробуйте ещё раз."
+                                .to_string();
+                        } else {
+                            note = format!("Что нового в версии {}:", version);
+                            lines.push("Компактная Главная и понятный индекс системы".into());
+                            lines.push("Автопоиск установленных игр и пресеты".into());
+                            lines.push("Новые твики и исправления Windows".into());
+                        }
+                        ui.label(RichText::new(note).size(11.5).color(MUTED));
+                        if !lines.is_empty() {
+                            ui.add_space(7.0);
+                            for line in &lines {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(4.0, 16.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        Pos2::new(dot_rect.center().x, dot_rect.center().y),
+                                        2.0,
+                                        ACCENT_LIGHT,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line).size(12.0).color(MUTED_2),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(5.0);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        let (line_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 1.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().hline(
+                            line_rect.x_range(),
+                            line_rect.center().y,
+                            Stroke::new(1.0, LINE_SOFT),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let link = egui::Button::new(
+                                RichText::new("Центр обновлений  →")
+                                    .size(12.0)
+                                    .color(ACCENT_LIGHT),
+                            )
+                            .frame(false);
+                            let lr = ui.add(link);
+                            if lr.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if lr.clicked() {
+                                open_center = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("v{}", version))
+                                        .size(10.5)
+                                        .color(MUTED),
+                                );
+                            });
+                        });
+                    });
+            });
+        let pop_rect = area.response.rect;
+        if open_center {
+            self.open_update_dialog();
+            self.home_update_open = false;
+        } else if let Some(pos) = ctx.input(|i| {
+            if i.pointer.any_click() {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        }) {
+            if !pop_rect.contains(pos) && !anchor.contains(pos) {
+                self.home_update_open = false;
+            }
         }
     }
 
     fn home_body(&mut self, ui: &mut Ui) {
-        let Some(info) = self.sysinfo.clone() else {
+        let Some(info) = self.sysinfo.as_ref() else {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Собираем данные о системе…").size(14.0).color(MUTED));
+                ui.label(
+                    RichText::new("Собираем данные о системе…")
+                        .size(14.0)
+                        .color(MUTED),
+                );
             });
             return;
         };
+        // Вертикальные отступы на «Главной» задаются вручную (add_space),
+        // без автоматической добавки item_spacing между блоками.
+        ui.spacing_mut().item_spacing.y = 0.0;
 
-        let cpu_frac = (info.cpu_load_pct / 100.0).clamp(0.0, 1.0);
         let ram_frac = (info.ram_used_mb / info.ram_total_mb.max(1.0)) as f32;
-        let ram_col = if ram_frac < 0.75 {
-            CYAN
-        } else if ram_frac < 0.9 {
-            YELLOW
-        } else {
-            RED
-        };
-        let disk_used_frac = (1.0 - info.disk_free_gb / info.disk_total_gb.max(0.1)) as f32;
+        let disk_used_frac =
+            (1.0 - info.disk_free_gb / info.disk_total_gb.max(0.1)).clamp(0.0, 1.0) as f32;
         let disk_col = if info.disk_free_pct > 25.0 {
             GREEN
         } else if info.disk_free_pct > 15.0 {
@@ -5056,357 +6703,672 @@ impl App {
         } else {
             RED
         };
+        let total_mb = info.temp_mb + info.d3d_mb + info.nv_mb;
+        let (score, done, total) = self.score();
+        let (grad_from, grad_to) = score_gradient(score);
+        let boost_busy = self.boost_busy;
+        let sensors_open = self.home_sensors_open;
 
-        // --- верхний ряд: 4 карточки с иконками, бейджами и спарклайнами ---
-        // Высота с запасом, чтобы нижние подписи не наезжали на спарклайны и полосы.
-        let card_h = 166.0;
-        let cpu_badge = format!("{:.0}%", info.cpu_load_pct);
-        let ram_badge = format!("{:.0}%", ram_frac * 100.0);
-        // Бейдж показывает процент занятости диска — как у ЦП и ОЗУ.
-        let disk_badge = format!("{:.0}%", disk_used_frac * 100.0);
         let os_short = short_os(&info.os_name);
-        let os_main = os_short.split(" · ").next().unwrap_or("Windows").to_string();
+        let os_main = os_short
+            .split(" · ")
+            .next()
+            .unwrap_or("Windows")
+            .to_string();
         let os_build = os_short
             .split(" · ")
             .nth(1)
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        let sys_sub = if os_build.is_empty() {
+        let os_sub = if os_build.is_empty() {
             format!("Аптайм: {}", fmt_uptime(info.uptime_secs))
         } else {
             format!("Сборка {} · {}", os_build, fmt_uptime(info.uptime_secs))
         };
+        let cpu_name = short_cpu(&info.cpu_name);
         let ram_value = format!(
             "{:.1} / {:.1} ГБ",
             info.ram_used_mb / 1024.0,
             info.ram_total_mb / 1024.0
         );
         let disk_value = format!("{:.1} ГБ свободно", info.disk_free_gb);
-        let disk_sub = format!("из {:.0} ГБ · занято {:.0}%", info.disk_total_gb, disk_used_frac * 100.0);
-        let cpu_name = short_cpu(&info.cpu_name);
-        let cpu_sub = format!("{} логических потоков", info.cpu_count);
+        let disk_extra = format!("{:.0} ГБ", info.disk_total_gb);
 
+        let processes = self.procs.len();
+        let threads: u32 = self.procs.iter().map(|p| p.threads).sum();
+        let services_total = self.services.len();
+        let services_running = self
+            .services
+            .iter()
+            .filter(|s| s.state == "Running")
+            .count();
+        let services_disabled = self.services.iter().filter(|s| s.start == "Disabled").count();
+        let startup_n = self.startup.len();
+
+        let mut go_tweaks = false;
+        let mut boost_clicked = false;
+        let mut sensors_toggle = false;
+        let mut quick_all = false;
+
+        // --- верхний ряд: видеокарта, процессор, память, диск ---
+        let total_w = ui.available_width();
+        let card_w = ((total_w - 36.0) / 4.0).floor();
+        let card_h = 136.0;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let w = ((ui.available_width() - 36.0) / 4.0).floor();
-            stat_card(
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
+            home_stat_card(
                 ui,
-                w,
+                card_w,
                 card_h,
-                StatCard {
-                    title: "ПРОЦЕССОР",
-                    icon: regular::CPU,
-                    value: &cpu_name,
-                    sub: &cpu_sub,
-                    accent: ACCENT,
-                    badge: Some((&cpu_badge, ACCENT_LIGHT)),
-                    frac: Some((cpu_frac, ACCENT)),
-                    spark: Some((&self.cpu_history, 100.0)),
+                "ВИДЕОКАРТА",
+                regular::MONITOR,
+                YELLOW,
+                &info.gpu_name,
+                HomeViz::Spark {
+                    values: &self.gpu_history,
+                    color: YELLOW,
+                    max: 100.0,
+                },
+                info.gpu_load_pct,
+                YELLOW,
+                None,
+            );
+            home_stat_card(
+                ui,
+                card_w,
+                card_h,
+                "ПРОЦЕССОР",
+                regular::CPU,
+                ACCENT,
+                &cpu_name,
+                HomeViz::Spark {
+                    values: &self.cpu_history,
+                    color: ACCENT_LIGHT,
+                    max: 100.0,
+                },
+                info.cpu_load_pct,
+                ACCENT_LIGHT,
+                None,
+            );
+            home_stat_card(
+                ui,
+                card_w,
+                card_h,
+                "ПАМЯТЬ",
+                regular::MEMORY,
+                CYAN,
+                &ram_value,
+                HomeViz::Spark {
+                    values: &self.ram_history,
+                    color: CYAN,
+                    max: 100.0,
+                },
+                ram_frac * 100.0,
+                CYAN,
+                None,
+            );
+            home_stat_card(
+                ui,
+                card_w,
+                card_h,
+                "ДИСК C:",
+                regular::HARD_DRIVES,
+                GREEN,
+                &disk_value,
+                HomeViz::Bar {
+                    frac: disk_used_frac,
+                    color: disk_col,
+                },
+                disk_used_frac * 100.0,
+                GREEN,
+                Some(&disk_extra),
+            );
+        });
+        ui.add_space(12.0);
+
+        // --- средний ряд: индекс системы + система сейчас ---
+        let total_w = ui.available_width();
+        let left_w = ((total_w - 12.0) * 0.46).floor();
+        let right_w = total_w - left_w - 12.0;
+        let mid_h = 356.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
+
+            // Индекс системы: 2 проверки (твики и очистка) + Boost.
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, mid_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin {
+                            left: 18,
+                            right: 18,
+                            top: 14,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width((left_w - 36.0).max(10.0));
+                            ui.set_height((mid_h - 28.0).max(10.0));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            section_title(ui, regular::SLIDERS_HORIZONTAL, "ИНДЕКС СИСТЕМЫ");
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                widgets::donut_chart(
+                                    ui,
+                                    "home_score",
+                                    widgets::DonutChart {
+                                        value: score as f32,
+                                        max: 100.0,
+                                        caption: "/ 100",
+                                        status: "",
+                                        from: grad_from,
+                                        to: grad_to,
+                                        size: 108.0,
+                                    },
+                                );
+                                ui.add_space(16.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add_space(27.0);
+                                    ui.label(
+                                        RichText::new(score_detail(score))
+                                            .font(font_bold(16.0))
+                                            .color(TEXT),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Из 2 проверок: твики, очистка.")
+                                            .size(11.5)
+                                            .color(MUTED),
+                                    );
+                                });
+                            });
+                            ui.add_space(14.0);
+                            let tweaks_val = format!("{} из {}", done, total);
+                            let clean_val = fmt_size_mb(total_mb);
+                            home_check_row(
+                                ui,
+                                regular::CHECK,
+                                GREEN,
+                                "Твики",
+                                &tweaks_val,
+                                true,
+                            );
+                            home_check_row(
+                                ui,
+                                regular::BROOM,
+                                CYAN,
+                                "Очистка",
+                                &clean_val,
+                                false,
+                            );
+
+                            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                                let link = egui::Button::new(
+                                    RichText::new("Настроить твики вручную  →")
+                                        .size(11.5)
+                                        .color(ACCENT_LIGHT),
+                                )
+                                .frame(false);
+                                let link_resp = ui.add_sized([ui.available_width(), 18.0], link);
+                                if link_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if link_resp.clicked() {
+                                    go_tweaks = true;
+                                }
+                                ui.add_space(8.0);
+                                let boost_label = if boost_busy {
+                                    format!("{}  Ускорение…", regular::LIGHTNING)
+                                } else {
+                                    format!("{}  Ускорить систему", regular::LIGHTNING)
+                                };
+                                let boost_btn = egui::Button::new(
+                                    RichText::new(boost_label)
+                                        .font(font_bold(13.0))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT)
+                                .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                                .corner_radius(CornerRadius::same(10));
+                                let resp = ui
+                                    .add_enabled_ui(!boost_busy, |ui| {
+                                        ui.add_sized([ui.available_width(), 42.0], boost_btn)
+                                    })
+                                    .inner
+                                    .on_hover_text(
+                                        "Применить безопасные твики (реклама, телеметрия, фоновые задачи, Microsoft Store и т.п.). Файлы и кэш ОЗУ не затрагиваются",
+                                    );
+                                if resp.clicked() {
+                                    boost_clicked = true;
+                                }
+                            });
+                        });
                 },
             );
-            stat_card(
-                ui,
-                w,
-                card_h,
-                StatCard {
-                    title: "ПАМЯТЬ",
-                    icon: regular::MEMORY,
-                    value: &ram_value,
-                    sub: &format!("занято {:.0}%", ram_frac * 100.0),
-                    accent: CYAN,
-                    badge: Some((&ram_badge, CYAN)),
-                    frac: Some((ram_frac, ram_col)),
-                    spark: Some((&self.ram_history, 100.0)),
-                },
-            );
-            stat_card(
-                ui,
-                w,
-                card_h,
-                StatCard {
-                    title: "ДИСК C:",
-                    icon: regular::HARD_DRIVES,
-                    value: &disk_value,
-                    sub: &disk_sub,
-                    accent: GREEN,
-                    badge: Some((&disk_badge, GREEN)),
-                    frac: Some((disk_used_frac, disk_col)),
-                    spark: None,
-                },
-            );
-            stat_card(
-                ui,
-                w,
-                card_h,
-                StatCard {
-                    title: "СИСТЕМА",
-                    icon: regular::DESKTOP,
-                    value: &os_main,
-                    sub: &sys_sub,
-                    accent: YELLOW,
-                    badge: None,
-                    frac: None,
-                    spark: None,
+
+            // Система сейчас: ОС, план питания и ресурсы.
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, mid_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin {
+                            left: 18,
+                            right: 18,
+                            top: 15,
+                            bottom: 13,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width((right_w - 36.0).max(10.0));
+                            ui.set_height((mid_h - 28.0).max(10.0));
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            ui.horizontal(|ui| {
+                                section_title(ui, regular::PULSE, "СИСТЕМА СЕЙЧАС");
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(6.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            3.0,
+                                            GREEN,
+                                        );
+                                        ui.label(RichText::new("онлайн").size(10.5).color(MUTED));
+                                    });
+                                });
+                            });
+                            ui.add_space(14.0);
+
+                            ui.label(
+                                RichText::new("СИСТЕМА")
+                                    .font(font_bold(9.5))
+                                    .color(MUTED),
+                            );
+                            ui.add_space(5.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&os_main).font(font_bold(14.0)).color(TEXT),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(&os_sub).size(11.5).color(MUTED));
+                            ui.add_space(12.0);
+                            home_hairline(ui);
+                            ui.add_space(12.0);
+
+                            ui.label(
+                                RichText::new("ПЛАН ПИТАНИЯ")
+                                    .font(font_bold(9.5))
+                                    .color(MUTED),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (dot_rect, _) = ui.allocate_exact_size(
+                                    Vec2::splat(6.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dot_rect.center(), 3.0, GREEN);
+                                ui.label(RichText::new(&info.power_plan).size(13.5).color(TEXT));
+                            });
+                            ui.add_space(12.0);
+                            home_hairline(ui);
+                            ui.add_space(12.0);
+
+                            ui.label(
+                                RichText::new("РЕСУРСЫ")
+                                    .font(font_bold(9.5))
+                                    .color(MUTED),
+                            );
+                            ui.add_space(8.0);
+                            let res_w = ui.available_width();
+                            let col_w = res_w / 3.0;
+                            let (res_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(res_w, 54.0), Sense::hover());
+                            let p = ui.painter_at(res_rect);
+                            let threads_sub = format!(
+                                "{} {}",
+                                home_thousands(threads as usize),
+                                home_plural(threads as usize, "поток", "потока", "потоков")
+                            );
+                            let startup_sub = home_plural(
+                                startup_n,
+                                "программа",
+                                "программы",
+                                "программ",
+                            )
+                            .to_string();
+                            // Данные берём из живого состояния, а не из макета.
+                            let proc_num = processes.to_string();
+                            let svc_num = services_running.to_string();
+                            let svc_suffix = format!("/ {}", services_total);
+                            let svc_sub = format!("отключено {}", services_disabled);
+                            let startup_num = startup_n.to_string();
+                            let cols: [(&str, Option<String>, &str, String); 3] = [
+                                (proc_num.as_str(), None, "ПРОЦЕССОВ", threads_sub),
+                                (
+                                    svc_num.as_str(),
+                                    Some(svc_suffix),
+                                    "СЛУЖБ",
+                                    svc_sub,
+                                ),
+                                (
+                                    startup_num.as_str(),
+                                    None,
+                                    "АВТОЗАГРУЗКА",
+                                    startup_sub,
+                                ),
+                            ];
+                            for (i, (num, suffix, label, sub)) in cols.iter().enumerate() {
+                                let col_left = res_rect.left() + i as f32 * col_w;
+                                if i > 0 {
+                                    p.vline(
+                                        col_left - 0.5,
+                                        res_rect.top()..=(res_rect.bottom() - 2.0),
+                                        Stroke::new(1.0, LINE_SOFT),
+                                    );
+                                }
+                                let x = col_left + if i > 0 { 12.0 } else { 0.0 };
+                                let num_g = p.layout_no_wrap(
+                                    (*num).to_string(),
+                                    font_bold(17.0),
+                                    TEXT,
+                                );
+                                let num_w = num_g.size().x;
+                                let num_h = num_g.size().y;
+                                p.galley(Pos2::new(x, res_rect.top()), num_g, TEXT);
+                                if let Some(suf) = suffix {
+                                    let suf_g = p.layout_no_wrap(
+                                        suf.clone(),
+                                        FontId::proportional(11.5),
+                                        MUTED,
+                                    );
+                                    p.galley(
+                                        Pos2::new(x + num_w + 3.0, res_rect.top() + num_h - suf_g.size().y),
+                                        suf_g,
+                                        MUTED,
+                                    );
+                                }
+                                p.text(
+                                    Pos2::new(x, res_rect.top() + 24.0),
+                                    Align2::LEFT_TOP,
+                                    *label,
+                                    font_bold(9.5),
+                                    MUTED,
+                                );
+                                p.text(
+                                    Pos2::new(x, res_rect.top() + 38.0),
+                                    Align2::LEFT_TOP,
+                                    sub.as_str(),
+                                    FontId::proportional(10.5),
+                                    MUTED,
+                                );
+                            }
+
+                            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                                let icon = if sensors_open {
+                                    regular::CARET_UP
+                                } else {
+                                    regular::CARET_DOWN
+                                };
+                                let label = if sensors_open {
+                                    "Свернуть датчики"
+                                } else {
+                                    "Все датчики (7)"
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("{}  {}", icon, label))
+                                        .size(11.5)
+                                        .color(if sensors_open { TEXT } else { MUTED }),
+                                )
+                                .frame(false);
+                                let resp = ui.add(btn);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    sensors_toggle = true;
+                                }
+                            });
+                        });
                 },
             );
         });
-        ui.add_space(14.0);
 
-        let total_w = ui.available_width();
-        let left_w = (total_w * 0.44).floor();
-        let right_w = total_w - left_w - 12.0;
-        let (score, done, total) = self.score();
-        let (grad_from, grad_to) = score_gradient(score);
-        let running = self.services.iter().filter(|s| s.state == "Running").count();
-        let disabled = self.services.iter().filter(|s| s.start == "Disabled").count();
-        let threads: u32 = self.procs.iter().map(|p| p.threads).sum();
-        let mut go_tweaks = false;
-        let mut boost_clicked = false;
-        let boost_busy = self.boost_busy;
+        // --- раскрывающаяся панель «Все датчики (7)» ---
+        if sensors_open {
+            ui.add_space(12.0);
+            let panel_w = ui.available_width();
+            let gpu_core = if info.gpu_core_mhz > 0 {
+                format!("{} МГц", info.gpu_core_mhz)
+            } else {
+                "—".to_string()
+            };
+            let gpu_mem = if info.gpu_mem_mhz > 0 {
+                format!("{} МГц", info.gpu_mem_mhz)
+            } else {
+                "—".to_string()
+            };
+            let cpu_mhz = if info.cpu_mhz > 0 {
+                format!("{:.2} ГГц", info.cpu_mhz as f32 / 1000.0)
+            } else {
+                "—".to_string()
+            };
+            let ram_cache = format!(
+                "{:.1} / {:.1} ГБ",
+                info.ram_free_mb / 1024.0,
+                info.ram_cached_mb / 1024.0
+            );
+            let commit = format!(
+                "{:.1} / {:.1} ГБ",
+                info.commit_used_mb / 1024.0,
+                info.commit_total_mb / 1024.0
+            );
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 15,
+                    bottom: 13,
+                })
+                .show(ui, |ui| {
+                    ui.set_width((panel_w - 36.0).max(10.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.horizontal(|ui| {
+                        section_title(ui, regular::PULSE, "ВСЕ ДАТЧИКИ");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("7 показателей · обновлено только что")
+                                    .size(10.5)
+                                    .color(MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let avail_w = ui.available_width();
+                    let gap = 30.0;
+                    let col_w = ((avail_w - 2.0 * gap) / 3.0).max(80.0);
+                    let row_h = 26.0;
+                    let rows_h = 20.0 + 3.0 * row_h;
+                    let (panel_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(avail_w, rows_h), Sense::hover());
+                    let p = ui.painter_at(panel_rect);
+                    let cols: [(&str, Vec<(&str, String)>); 3] = [
+                        (
+                            "ВИДЕОКАРТА",
+                            vec![
+                                ("Видеокарта", info.gpu_name.clone()),
+                                ("Частота чипа", gpu_core),
+                                ("Частота памяти", gpu_mem),
+                            ],
+                        ),
+                        (
+                            "ПРОЦЕССОР",
+                            vec![
+                                ("Процессор", short_cpu(&info.cpu_name)),
+                                ("Тактовая частота", cpu_mhz),
+                            ],
+                        ),
+                        (
+                            "ПАМЯТЬ",
+                            vec![
+                                ("Свободная / кэшированная ОЗУ", ram_cache),
+                                ("Выделено памяти (commit)", commit),
+                            ],
+                        ),
+                    ];
+                    for (i, (group, rows)) in cols.iter().enumerate() {
+                        let col_left = panel_rect.left() + i as f32 * (col_w + gap);
+                        if i > 0 {
+                            p.vline(
+                                col_left - gap * 0.5,
+                                panel_rect.top()..=panel_rect.bottom(),
+                                Stroke::new(1.0, LINE_SOFT),
+                            );
+                        }
+                        p.text(
+                            Pos2::new(col_left, panel_rect.top()),
+                            Align2::LEFT_TOP,
+                            *group,
+                            font_bold(9.5),
+                            MUTED,
+                        );
+                        for (j, (key, value)) in rows.iter().enumerate() {
+                            let row_top = panel_rect.top() + 20.0 + j as f32 * row_h;
+                            if j > 0 {
+                                p.hline(
+                                    col_left..=(col_left + col_w),
+                                    row_top,
+                                    Stroke::new(1.0, LINE_SOFT),
+                                );
+                            }
+                            let cy = row_top + row_h * 0.5;
+                            p.text(
+                                Pos2::new(col_left, cy),
+                                Align2::LEFT_CENTER,
+                                *key,
+                                FontId::proportional(11.0),
+                                MUTED,
+                            );
+                            let galley = p.layout_no_wrap(
+                                value.clone(),
+                                font_bold(10.5),
+                                MUTED_2,
+                            );
+                            p.galley(
+                                Pos2::new(
+                                    col_left + col_w - galley.size().x,
+                                    cy - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                MUTED_2,
+                            );
+                        }
+                    }
+                });
+        }
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-
-            // --- Hero-блок: компактный «Индекс оптимизации» + BOOST в один клик ---
-            card(ui, card_frame_pad(18.0), |ui| {
-                ui.set_width((left_w - 36.0).max(10.0));
-                ui.set_min_height(236.0);
-                section_title(ui, regular::SLIDERS_HORIZONTAL, "ИНДЕКС ОПТИМИЗАЦИИ");
-                ui.add_space(6.0);
+        // --- быстрая очистка: компактная строка внизу ---
+        ui.add_space(10.0);
+        section_title(ui, regular::BROOM, "БЫСТРАЯ ОЧИСТКА");
+        ui.add_space(6.0);
+        let clean_w = ui.available_width();
+        Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 11,
+                bottom: 11,
+            })
+            .show(ui, |ui| {
+                ui.set_width((clean_w - 32.0).max(10.0));
+                ui.set_height(37.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    widgets::donut_chart(
-                        ui,
-                        "home_score",
-                        widgets::DonutChart {
-                            value: score as f32,
-                            max: 100.0,
-                            caption: "/ 100",
-                            status: score_level(score),
-                            from: grad_from,
-                            to: grad_to,
-                            size: 104.0,
-                        },
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(icon_rect, CornerRadius::same(9), tint(ACCENT, 30));
+                    ui.painter().text(
+                        icon_rect.center(),
+                        Align2::CENTER_CENTER,
+                        regular::BROOM,
+                        widgets::icon_font(18.0),
+                        ACCENT_LIGHT,
                     );
+                    ui.add_space(12.0);
                     ui.vertical(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(score_detail(score))
-                                .font(font_bold(14.5))
-                                .color(TEXT),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Активно твиков").size(11.0).color(MUTED));
-                        ui.label(
-                            RichText::new(format!("{} из {}", done, total))
-                                .font(font_bold(19.0))
-                                .color(TEXT),
-                        );
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(fmt_size_mb(total_mb))
+                                    .font(font_bold(17.0))
+                                    .color(CYAN),
+                            );
+                            ui.label(
+                                RichText::new("мусора можно очистить")
+                                    .size(12.5)
+                                    .color(MUTED_2),
+                            );
+                        });
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(format!(
-                                "Осталось включить: {}",
-                                total.saturating_sub(done)
+                                "TEMP {}  ·  D3D {}  ·  NVIDIA {}",
+                                fmt_size_mb(info.temp_mb),
+                                fmt_size_mb(info.d3d_mb),
+                                fmt_size_mb(info.nv_mb)
                             ))
                             .size(11.0)
                             .color(MUTED),
                         );
                     });
-                });
-                ui.add_space(10.0);
-                let boost_label = if boost_busy {
-                    format!("{}  УСКОРЕНИЕ…", regular::LIGHTNING)
-                } else {
-                    format!("{}  УСКОРИТЬ СИСТЕМУ", regular::LIGHTNING)
-                };
-                let boost_btn = egui::Button::new(
-                    RichText::new(boost_label)
-                        .font(font_bold(14.5))
-                        .color(Color32::WHITE),
-                )
-                .fill(ACCENT)
-                .stroke(Stroke::new(1.0, ACCENT_LIGHT))
-                .corner_radius(CornerRadius::same(10));
-                if ui
-                    .add_enabled_ui(!boost_busy, |ui| {
-                        ui.add_sized([ui.available_width(), 44.0], boost_btn)
-                    })
-                    .inner
-                    .on_hover_text(
-                        "Применить безопасные твики (реклама, телеметрия, фоновые задачи, Microsoft Store и т.п.). Файлы и кэш ОЗУ не затрагиваются",
-                    )
-                    .clicked()
-                {
-                    boost_clicked = true;
-                }
-                ui.add_space(7.0);
-                ui.vertical_centered(|ui| {
-                    let link = egui::Button::new(
-                        RichText::new(format!(
-                            "{}  Настроить твики ({}/{})",
-                            regular::SLIDERS_HORIZONTAL,
-                            done,
-                            total
-                        ))
-                        .size(12.5)
-                        .color(ACCENT_LIGHT),
-                    )
-                    .frame(false);
-                    let resp = ui.add(link);
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        go_tweaks = true;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{}  Очистить всё", regular::BROOM))
+                                .size(12.5)
+                                .color(TEXT),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(9));
+                        if ui.add_sized([150.0, 34.0], btn).clicked() {
+                            quick_all = true;
+                        }
+                    });
                 });
             });
 
-            // --- Сводка состояния системы ---
-            card(ui, card_frame_pad(18.0), |ui| {
-                ui.set_width((right_w - 36.0).max(10.0));
-                ui.set_min_height(236.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                section_title(ui, regular::PULSE, "СОСТОЯНИЕ СИСТЕМЫ");
-                info_row(ui, "Видеокарта", &info.gpu_name);
-                info_row(
-                    ui,
-                    "Загрузка видеокарты (GPU)",
-                    &format!("{:.0}%", info.gpu_load_pct),
-                );
-                info_row(
-                    ui,
-                    "Частота чипа (GPU)",
-                    &if info.gpu_core_mhz > 0 {
-                        format!("{} МГц", info.gpu_core_mhz)
-                    } else {
-                        "—".to_string()
-                    },
-                );
-                info_row(
-                    ui,
-                    "Частота памяти (GPU)",
-                    &if info.gpu_mem_mhz > 0 {
-                        format!("{} МГц", info.gpu_mem_mhz)
-                    } else {
-                        "—".to_string()
-                    },
-                );
-                info_row(ui, "План питания", &info.power_plan);
-                info_row(
-                    ui,
-                    "Процессов",
-                    &format!("{} (потоков: {})", self.procs.len(), threads),
-                );
-                info_row(
-                    ui,
-                    "Служб работает",
-                    &format!(
-                        "{} из {} (отключено: {})",
-                        running,
-                        self.services.len(),
-                        disabled
-                    ),
-                );
-                info_row(ui, "Автозагрузка", &format!("{} элем.", self.startup.len()));
-                info_row(
-                    ui,
-                    "Свободная / кэшированная ОЗУ",
-                    &format!(
-                        "{:.1} / {:.1} ГБ",
-                        info.ram_free_mb / 1024.0,
-                        info.ram_cached_mb / 1024.0
-                    ),
-                );
-                info_row(
-                    ui,
-                    "Выделено памяти (commit)",
-                    &format!(
-                        "{:.1} / {:.1} ГБ",
-                        info.commit_used_mb / 1024.0,
-                        info.commit_total_mb / 1024.0
-                    ),
-                );
-                info_row(
-                    ui,
-                    "Кэши",
-                    &format!(
-                        "TEMP {} МБ · D3D {} МБ · NVIDIA {} МБ",
-                        info.temp_mb, info.d3d_mb, info.nv_mb
-                    ),
-                );
-            });
-        });
+        // --- действия после отрисовки ---
+        if sensors_toggle {
+            self.home_sensors_open = !self.home_sensors_open;
+        }
+        if go_tweaks {
+            self.switch_page(Page::Tweaks);
+        }
         if boost_clicked {
             self.spawn_boost();
         }
-        if go_tweaks {
-            self.page = Page::Tweaks;
-            self.reload_tweaks();
-        }
-        ui.add_space(14.0);
-
-        // --- Быстрая очистка: одна широкая панель ---
-        section_title(ui, regular::BROOM, "БЫСТРАЯ ОЧИСТКА");
-        ui.add_space(6.0);
-        let total_mb = info.temp_mb + info.d3d_mb + info.nv_mb;
-        let quick_w = ui.available_width();
-        let mut quick_all = false;
-        card(ui, card_frame_pad(16.0), |ui| {
-            ui.set_width((quick_w - 32.0).max(10.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(icon_rect, CornerRadius::same(12), tint(ACCENT, 30));
-                ui.painter().text(
-                    icon_rect.center(),
-                    Align2::CENTER_CENTER,
-                    regular::BROOM,
-                    widgets::icon_font(20.0),
-                    ACCENT_LIGHT,
-                );
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            RichText::new(fmt_size_mb(total_mb))
-                                .font(font_bold(21.0))
-                                .color(CYAN),
-                        );
-                        ui.label(
-                            RichText::new("мусора можно очистить")
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                    });
-                    ui.label(
-                        RichText::new(format!(
-                            "TEMP {}  •  D3D {}  •  NVIDIA {}",
-                            fmt_size_mb(info.temp_mb),
-                            fmt_size_mb(info.d3d_mb),
-                            fmt_size_mb(info.nv_mb)
-                        ))
-                        .size(11.5)
-                        .color(MUTED),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{}  Очистить всё", regular::TRASH))
-                            .font(font_bold(13.0))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(ACCENT)
-                    .stroke(Stroke::new(1.0, ACCENT_LIGHT))
-                    .corner_radius(CornerRadius::same(9));
-                    if ui.add_sized([168.0, 38.0], btn).clicked() {
-                        quick_all = true;
-                    }
-                });
-            });
-        });
         if quick_all {
             self.spawn_cleanup_all();
             self.set_toast("Очистка выполняется…", false);
@@ -5433,6 +7395,8 @@ impl App {
                 status: ApplyStatus::Waiting,
             })
             .collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = cancel.clone();
         self.apply_job = Some(ApplyJob {
             items,
             restore: if with_restore {
@@ -5444,20 +7408,32 @@ impl App {
             reboot_needed: false,
             done_count: 0,
             failed_count: 0,
+            cancel,
+            cancelled: false,
+            show_all: false,
         });
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
             if with_restore {
                 let _ = tx.send(Msg::ApplyEvent(ApplyEvent::RestoreStarted));
+                ctx.request_repaint();
                 let res = sys::create_restore_point("MyBoost: перед применением твиков");
                 let _ = tx.send(Msg::ApplyEvent(ApplyEvent::RestoreDone(res)));
+                ctx.request_repaint();
             }
             for (i, (t, change)) in jobs.into_iter().enumerate() {
+                if cancel_thread.load(Ordering::Relaxed) {
+                    break;
+                }
                 let _ = tx.send(Msg::ApplyEvent(ApplyEvent::Started(i)));
+                ctx.request_repaint();
                 let res = apply_change(t, change);
                 let _ = tx.send(Msg::ApplyEvent(ApplyEvent::Done(i, res)));
+                ctx.request_repaint();
             }
             let _ = tx.send(Msg::ApplyEvent(ApplyEvent::Finished));
+            ctx.request_repaint();
         });
     }
 
@@ -5471,13 +7447,13 @@ impl App {
         let selected_view = self.fix_view;
         let scanning = self.fix_scan_busy;
         let busy_id = self.fix_busy;
-        let found_map: HashMap<&'static str, String> = self
+        let found_map: HashMap<&'static str, &str> = self
             .found_fixes
             .iter()
-            .map(|f| (f.def.id, f.detail.clone()))
+            .map(|f| (f.def.id, f.detail.as_str()))
             .collect();
         let items = fixes::list(selected_view, FixSort::Priority, &self.found_fixes);
-        let expanded = self.fix_expanded.clone();
+        let expanded = &self.fix_expanded;
 
         let counts: Vec<(FixView, usize)> = FIX_MENU_ORDER
             .iter()
@@ -5664,7 +7640,7 @@ impl App {
 
                             for def in &items {
                                 let is_open = expanded.contains(def.id);
-                                let found_detail = found_map.get(def.id);
+                                let found_detail = found_map.get(def.id).copied();
                                 card(ui, card_frame(), |ui| {
                                     ui.horizontal(|ui| {
                                         let right_w = 232.0;
@@ -5904,14 +7880,22 @@ impl App {
             .copied()
             .collect();
 
-        // Справа — карточки выбранной категории (или все, если выбрано «Все твики»).
-        let visible: Vec<usize> = self
+        // Справа — карточки выбранной категории (или все, если выбрано «Все твики»),
+        // отсортированные по раскладке категорий и групп.
+        let layout_order = tweak_layout_order();
+        let mut visible: Vec<usize> = self
             .tweak_rows
             .iter()
             .enumerate()
             .filter(|(_, r)| selected_cat.is_none_or(|c| r.t.in_cat(c)))
             .map(|(i, _)| i)
             .collect();
+        visible.sort_by_key(|&i| {
+            layout_order
+                .get(self.tweak_rows[i].t.title)
+                .copied()
+                .unwrap_or((usize::MAX, usize::MAX))
+        });
 
         let mut new_cat: Option<Option<&'static str>> = None;
         let mut select_toggle: Option<(&'static tweaks::Tweak, bool)> = None;
@@ -6079,28 +8063,27 @@ impl App {
                         .id_salt(("tweaks_scroll", selected_cat.unwrap_or("Все твики")))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            let layout_groups = selected_cat
+                                .map(tweak_layout_groups)
+                                .unwrap_or(&[]);
+                            let mut current_group: Option<&str> = None;
                             for &i in &visible {
                                 let t = self.tweak_rows[i].t;
                                 let on = self.tweak_rows[i].on;
                                 let pending = self.pending_tweaks.get(t.title).copied();
                                 if rich {
-                                    let groups: &[(&str, &str)] = match selected_cat {
-                                        Some("Базовое") => BASIC_GROUPS,
-                                        Some("Кастомизация") => CUSTOM_GROUPS,
-                                        Some("Приватность") => PRIVACY_GROUPS,
-                                        Some("Безопасность") => SECURITY_GROUPS,
-                                        Some("Разное") => MISC_GROUPS,
-                                        Some("Задачи") => TASK_GROUPS,
-                                        _ => &[],
-                                    };
-                                    if let Some((heading, _)) =
-                                        groups.iter().find(|(_, first)| *first == t.title)
+                                    if let Some((heading, _)) = layout_groups
+                                        .iter()
+                                        .find(|(_, titles)| titles.contains(&t.title))
                                     {
-                                        if i != visible[0] {
+                                        if current_group != Some(*heading) {
+                                            if current_group.is_some() {
+                                                ui.add_space(4.0);
+                                            }
+                                            group_heading(ui, heading);
                                             ui.add_space(4.0);
+                                            current_group = Some(*heading);
                                         }
-                                        group_heading(ui, heading);
-                                        ui.add_space(4.0);
                                     }
                                     let collapsed = !self.basic_expanded.contains(t.title);
                                     let detail_open = self.basic_detail_open.contains(t.title);
@@ -6349,23 +8332,24 @@ impl App {
             .iter()
             .filter(|p| {
                 q.is_empty()
-                    || p.name.to_lowercase().contains(&q)
+                    || contains_ci(&p.name, &q)
                     || p.pid.to_string().contains(&q)
             })
             .collect();
-        let mut rows: Vec<Vec<(String, Option<Color32>)>> = Vec::with_capacity(filtered.len());
+        let mut rows: Vec<Vec<(Cow<'_, str>, Option<Color32>)>> =
+            Vec::with_capacity(filtered.len());
         let mut pids: Vec<u32> = Vec::with_capacity(filtered.len());
         for p in &filtered {
             pids.push(p.pid);
             let ram_col = if p.ws_mb >= 300.0 { Some(YELLOW) } else { None };
             let cpu_col = if p.cpu_pct >= 15.0 { Some(YELLOW) } else { None };
             rows.push(vec![
-                (p.name.clone(), Some(TEXT)),
-                (p.pid.to_string(), Some(MUTED)),
-                (format!("{:.1}", p.ws_mb), ram_col),
-                (format!("{:.1}", p.cpu_pct), cpu_col),
-                (p.threads.to_string(), Some(MUTED)),
-                (p.path.clone(), Some(MUTED)),
+                (Cow::Borrowed(p.name.as_str()), Some(TEXT)),
+                (Cow::Owned(p.pid.to_string()), Some(MUTED)),
+                (Cow::Owned(format!("{:.1}", p.ws_mb)), ram_col),
+                (Cow::Owned(format!("{:.1}", p.cpu_pct)), cpu_col),
+                (Cow::Owned(p.threads.to_string()), Some(MUTED)),
+                (Cow::Borrowed(p.path.as_str()), Some(MUTED)),
             ]);
         }
         let selected_idx = self
@@ -6482,8 +8466,8 @@ impl App {
             .iter()
             .filter(|s| {
                 let ok_q = q.is_empty()
-                    || s.name.to_lowercase().contains(&q)
-                    || s.display.to_lowercase().contains(&q);
+                    || contains_ci(&s.name, &q)
+                    || contains_ci(&s.display, &q);
                 let ok_f = match self.svc_filter {
                     1 => s.state == "Running",
                     2 => s.state == "Stopped",
@@ -6493,7 +8477,8 @@ impl App {
                 ok_q && ok_f
             })
             .collect();
-        let mut rows: Vec<Vec<(String, Option<Color32>)>> = Vec::with_capacity(filtered.len());
+        let mut rows: Vec<Vec<(Cow<'_, str>, Option<Color32>)>> =
+            Vec::with_capacity(filtered.len());
         for s in &filtered {
             let (st_txt, st_col) = match s.state.as_str() {
                 "Running" => ("Работает", GREEN),
@@ -6509,10 +8494,10 @@ impl App {
                 other => (other, TEXT),
             };
             rows.push(vec![
-                (s.name.clone(), Some(TEXT)),
-                (s.display.clone(), Some(TEXT)),
-                (st_txt.to_string(), Some(st_col)),
-                (start_txt.to_string(), Some(start_col)),
+                (Cow::Borrowed(s.name.as_str()), Some(TEXT)),
+                (Cow::Borrowed(s.display.as_str()), Some(TEXT)),
+                (Cow::Borrowed(st_txt), Some(st_col)),
+                (Cow::Borrowed(start_txt), Some(start_col)),
             ]);
         }
         let selected_idx = self
@@ -6767,9 +8752,11 @@ impl App {
 
         if let Some(it) = remove {
             let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
             thread::spawn(move || {
                 let r = sys::delete_startup(&it);
                 let _ = tx.send(Msg::Action(r));
+                ctx.request_repaint();
             });
         }
         if let Some(name) = disable_service {
@@ -6851,20 +8838,15 @@ impl App {
         let q = self.app_search.trim().to_lowercase();
         let matches = |a: &AppEntry| {
             q.is_empty()
-                || a.name.to_lowercase().contains(&q)
-                || a.publisher.to_lowercase().contains(&q)
+                || contains_ci(&a.name, &q)
+                || contains_ci(&a.publisher, &q)
         };
-        let system_apps: Vec<AppEntry> = self
-            .apps
-            .iter()
-            .filter(|a| a.system && matches(a))
-            .cloned()
-            .collect();
-        let normal_apps: Vec<AppEntry> = self
+        let system_apps: Vec<&AppEntry> =
+            self.apps.iter().filter(|a| a.system && matches(a)).collect();
+        let normal_apps: Vec<&AppEntry> = self
             .apps
             .iter()
             .filter(|a| !a.system && matches(a))
-            .cloned()
             .collect();
         let busy = self.uninstall_busy.is_some();
         let mut to_remove: Option<AppEntry> = None;
@@ -6897,7 +8879,7 @@ impl App {
                 }
                 for app in &system_apps {
                     if uninstall_app_card(ui, app, busy) {
-                        to_remove = Some(app.clone());
+                        to_remove = Some((*app).clone());
                     }
                     ui.add_space(8.0);
                 }
@@ -6915,7 +8897,7 @@ impl App {
                 }
                 for app in &normal_apps {
                     if uninstall_app_card(ui, app, busy) {
-                        to_remove = Some(app.clone());
+                        to_remove = Some((*app).clone());
                     }
                     ui.add_space(8.0);
                 }
@@ -7107,9 +9089,11 @@ impl App {
                     .fill(Color32::from_rgb(170, 52, 64));
                     if ui.add(danger).clicked() {
                         let tx = self.tx.clone();
+                        let ctx = self.ctx.clone();
                         thread::spawn(move || {
                             let r = sys::kill_process(pid);
                             let _ = tx.send(Msg::Action(r));
+                            ctx.request_repaint();
                         });
                         close = true;
                     }
@@ -7120,256 +9104,596 @@ impl App {
         }
     }
 
-    /// Мини-окно применения изменений: точка восстановления, прогресс по твикам,
-    /// итог и кнопки перезагрузки (если она нужна).
+    /// Модальное окно применения изменений: шаги, прогресс, итоги и перезагрузка.
     fn apply_window(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.apply_job else {
-            return;
-        };
-        let total = job.items.len();
-        let finished_count = job.done_count + job.failed_count;
-        let finished = job.finished;
-        let reboot_needed = job.reboot_needed;
-        let restore = job.restore.clone();
+        let failed_jobs: Vec<(&'static tweaks::Tweak, PendingChange)> = self
+            .apply_job
+            .as_ref()
+            .map(|job| {
+                job.items
+                    .iter()
+                    .filter(|it| matches!(it.status, ApplyStatus::Failed(_)))
+                    .map(|it| (it.tweak, it.change))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let skipped_jobs: Vec<(&'static tweaks::Tweak, PendingChange)> = self
+            .apply_job
+            .as_ref()
+            .map(|job| {
+                job.items
+                    .iter()
+                    .filter(|it| matches!(it.status, ApplyStatus::Waiting) && job.cancelled)
+                    .map(|it| (it.tweak, it.change))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut close = false;
         let mut reboot = false;
+        let mut request_cancel = false;
+        let mut toggle_show_all = false;
+        let mut retry_failed = false;
+        let mut resume_skipped = false;
 
-        egui::Window::new("Применение изменений")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(480.0);
-                ui.add_space(4.0);
-                let restoring = matches!(
-                    restore,
-                    Some(RestoreStatus::Pending) | Some(RestoreStatus::Running)
-                );
-                if !finished {
-                    if restoring {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new("Создание точки восстановления Windows…")
-                                    .font(font_bold(13.5))
-                                    .color(TEXT),
-                            );
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(format!(
-                                    "Применяется {} из {}…",
-                                    (finished_count + 1).min(total.max(1)),
-                                    total
-                                ))
-                                .font(font_bold(13.5))
-                                .color(TEXT),
-                            );
-                        });
-                        ui.add_space(6.0);
-                        let frac = if total > 0 {
-                            finished_count as f32 / total as f32
-                        } else {
-                            0.0
-                        };
-                        progress_bar(ui, ui.available_width(), 6.0, frac, ACCENT);
-                    }
-                    ui.add_space(10.0);
-                } else {
-                    let (title, color) = if job.failed_count == 0 {
-                        (
-                            format!("Готово: применено {} из {}", job.done_count, total),
-                            GREEN,
-                        )
-                    } else {
-                        (
-                            format!(
-                                "Применено {} из {}, ошибок: {}",
-                                job.done_count, total, job.failed_count
-                            ),
-                            YELLOW,
-                        )
-                    };
-                    ui.label(RichText::new(title).font(font_bold(14.5)).color(color));
-                    ui.add_space(8.0);
-                }
+        {
+            let Some(job) = &self.apply_job else {
+                return;
+            };
+            let total = job.items.len();
+            let has_restore = job.restore.is_some();
+            let total_steps = total + usize::from(has_restore);
+            let restore_done = matches!(
+                job.restore,
+                Some(RestoreStatus::Done) | Some(RestoreStatus::Failed(_))
+            );
+            let completed_steps = usize::from(restore_done) + job.done_count + job.failed_count;
+            let finished = job.finished;
+            let cancelled = job.cancelled;
+            let reboot_needed = job.reboot_needed;
+            let show_all = job.show_all;
+            let running = !finished;
+            let restoring = matches!(
+                job.restore,
+                Some(RestoreStatus::Pending) | Some(RestoreStatus::Running)
+            );
+            let current_title = if restoring {
+                "Создание точки восстановления Windows".to_string()
+            } else if let Some(item) = job
+                .items
+                .iter()
+                .find(|it| matches!(it.status, ApplyStatus::Running))
+            {
+                item.tweak.title.to_string()
+            } else if running {
+                "Подготовка…".to_string()
+            } else {
+                String::new()
+            };
+            let skipped_count = job
+                .items
+                .iter()
+                .filter(|it| matches!(it.status, ApplyStatus::Waiting))
+                .count();
 
-                ScrollArea::vertical()
-                    .id_salt("apply_log_scroll")
-                    .max_height(300.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if let Some(r) = &restore {
+            let response = egui::Modal::new(egui::Id::unique("apply_changes_modal"))
+                .backdrop_color(Color32::from_black_alpha(176))
+                .frame(
+                    Frame::new()
+                        .fill(Color32::from_rgb(21, 24, 32))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(0))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 12],
+                            blur: 40,
+                            spread: 0,
+                            color: Color32::from_black_alpha(160),
+                        }),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(560.0);
+
+                    // ---------- Шапка ----------
+                    Frame::new()
+                        .fill(Color32::from_rgb(25, 29, 40))
+                        .corner_radius(CornerRadius {
+                            nw: 17,
+                            sw: 0,
+                            ne: 17,
+                            se: 0,
+                        })
+                        .inner_margin(Margin {
+                            left: 20,
+                            right: 20,
+                            top: 16,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.set_min_height(22.0);
-                                match r {
-                                    RestoreStatus::Pending | RestoreStatus::Running => {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new("Точка восстановления Windows")
-                                                .size(13.0)
-                                                .color(TEXT),
-                                        );
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let (title_glyph, title_color) = if finished {
+                                    if cancelled {
+                                        (regular::STOP_CIRCLE, YELLOW)
+                                    } else if job.failed_count > 0 {
+                                        (regular::WARNING, YELLOW)
+                                    } else {
+                                        (regular::CHECK_CIRCLE, GREEN)
                                     }
-                                    RestoreStatus::Done => {
-                                        ui.label(
-                                            RichText::new(regular::CHECK)
-                                                .font(widgets::icon_font(14.0))
-                                                .color(GREEN),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                "Точка восстановления Windows создана",
-                                            )
-                                            .size(13.0)
-                                            .color(TEXT),
-                                        );
-                                    }
-                                    RestoreStatus::Failed(_) => {
-                                        ui.label(
-                                            RichText::new(regular::WARNING)
-                                                .font(widgets::icon_font(14.0))
-                                                .color(YELLOW),
-                                        );
-                                        ui.label(
-                                            RichText::new("Точка восстановления не создана")
-                                                .size(13.0)
-                                                .color(YELLOW),
-                                        );
-                                    }
-                                }
-                            });
-                            if let RestoreStatus::Failed(e) = r {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{} (твики будут применены без точки восстановления)",
-                                            e
-                                        ))
-                                        .size(11.5)
-                                        .color(MUTED),
-                                    )
-                                    .wrap(),
+                                } else if restoring {
+                                    (regular::SHIELD_CHECK, ACCENT_LIGHT)
+                                } else {
+                                    (regular::LIGHTNING, ACCENT_LIGHT)
+                                };
+                                let (irect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    irect,
+                                    CornerRadius::same(11),
+                                    tint(title_color, 32),
                                 );
-                            }
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                        }
-
-                        for item in &job.items {
-                            let action_text = apply_action_text(item.tweak, item.change);
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(22.0);
-                                match &item.status {
-                                    ApplyStatus::Waiting => {
-                                        ui.label(
-                                            RichText::new(regular::CIRCLE)
-                                                .font(widgets::icon_font(14.0))
-                                                .color(MUTED),
-                                        );
-                                    }
-                                    ApplyStatus::Running => {
-                                        ui.spinner();
-                                    }
-                                    ApplyStatus::Done => {
-                                        ui.label(
-                                            RichText::new(regular::CHECK)
-                                                .font(widgets::icon_font(14.0))
-                                                .color(GREEN),
-                                        );
-                                    }
-                                    ApplyStatus::Failed(_) => {
-                                        ui.label(
-                                            RichText::new(regular::X)
-                                                .font(widgets::icon_font(14.0))
-                                                .color(RED),
-                                        );
-                                    }
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(action_text).size(12.0).color(MUTED),
-                                    );
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.painter().text(
+                                    irect.center(),
+                                    Align2::CENTER_CENTER,
+                                    title_glyph,
+                                    widgets::icon_font(19.0),
+                                    title_color,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let title = if finished {
+                                        if cancelled {
+                                            "Остановлено".to_string()
+                                        } else if job.failed_count > 0 {
+                                            "Готово с ошибками".to_string()
+                                        } else {
+                                            "Готово".to_string()
+                                        }
+                                    } else {
+                                        "Применение изменений".to_string()
+                                    };
+                                    ui.label(RichText::new(title).font(font_bold(16.5)).color(TEXT));
+                                    if running {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(item.tweak.title)
-                                                    .size(13.0)
-                                                    .color(TEXT),
+                                                RichText::new(format!("Сейчас: {}", current_title))
+                                                    .size(11.5)
+                                                    .color(MUTED),
                                             )
-                                            .wrap(),
+                                            .truncate(),
                                         );
-                                    });
+                                    } else {
+                                        let mut sub =
+                                            format!("Применено {} из {}", job.done_count, total);
+                                        if skipped_count > 0 {
+                                            sub.push_str(&format!(" · пропущено {}", skipped_count));
+                                        }
+                                        if job.failed_count > 0 {
+                                            sub.push_str(&format!(" · ошибок {}", job.failed_count));
+                                        }
+                                        ui.label(RichText::new(sub).size(11.5).color(MUTED));
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if running {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} / {}",
+                                                completed_steps.min(total_steps),
+                                                total_steps
+                                            ))
+                                            .font(font_bold(12.5))
+                                            .color(ACCENT_LIGHT),
+                                        );
+                                    } else {
+                                        let close_btn = egui::Button::new(
+                                            RichText::new(regular::X)
+                                                .font(widgets::icon_font(13.0))
+                                                .color(MUTED),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(7));
+                                        if ui.add(close_btn).on_hover_text("Закрыть").clicked() {
+                                            close = true;
+                                        }
+                                    }
                                 });
                             });
-                            if let ApplyStatus::Failed(e) = &item.status {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("Ошибка: {}", e))
-                                            .size(11.5)
-                                            .color(RED),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-
-                if finished {
-                    ui.add_space(10.0);
-                    if reboot_needed {
-                        ui.label(
-                            RichText::new(
-                                "Чтобы изменения вступили в силу, перезагрузите компьютер.",
-                            )
-                            .size(12.5)
-                            .color(YELLOW),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let reboot_btn = egui::Button::new(
-                                RichText::new(format!("{}  Перезагрузить ПК", regular::POWER))
-                                    .font(font_bold(13.0))
-                                    .color(Color32::from_rgb(24, 22, 16)),
-                            )
-                            .fill(YELLOW)
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(253, 224, 71)))
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(reboot_btn).clicked() {
-                                reboot = true;
-                            }
-                            let later_btn = egui::Button::new(
-                                RichText::new("Перезагрузить позже").size(13.0).color(TEXT),
-                            )
-                            .fill(Color32::from_rgb(30, 35, 50))
-                            .stroke(Stroke::new(1.0, LINE))
-                            .corner_radius(CornerRadius::same(8));
-                            if ui.add(later_btn).clicked() {
-                                close = true;
+                            if running {
+                                ui.add_space(12.0);
+                                let frac = if total_steps > 0 {
+                                    completed_steps as f32 / total_steps as f32
+                                } else {
+                                    0.0
+                                };
+                                progress_bar(ui, ui.available_width(), 7.0, frac, ACCENT);
                             }
                         });
-                    } else {
-                        let ok_btn = egui::Button::new(
-                            RichText::new("Готово")
-                                .font(font_bold(13.0))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(ACCENT)
-                        .stroke(Stroke::new(1.0, ACCENT_LIGHT))
-                        .corner_radius(CornerRadius::same(8));
-                        if ui.add(ok_btn).clicked() {
-                            close = true;
-                        }
-                    }
-                }
-            });
 
-        if reboot {
+                    // ---------- Тело ----------
+                    Frame::new()
+                        .fill(Color32::from_rgb(21, 24, 32))
+                        .inner_margin(Margin {
+                            left: 20,
+                            right: 20,
+                            top: 14,
+                            bottom: 8,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if running {
+                                if let Some(r) = &job.restore {
+                                    restore_point_card(ui, r);
+                                    ui.add_space(10.0);
+                                }
+                                ScrollArea::vertical()
+                                    .id_salt("apply_modal_running")
+                                    .max_height(320.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for item in &job.items {
+                                            apply_item_row(ui, item, false);
+                                            ui.add_space(6.0);
+                                        }
+                                    });
+                            } else {
+                                // --- Экран итогов ---
+                                let (restore_value, restore_color) = match &job.restore {
+                                    None => ("Не требовалась", MUTED),
+                                    Some(RestoreStatus::Done) => ("Создана", GREEN),
+                                    Some(RestoreStatus::Failed(_)) => ("Не создана", YELLOW),
+                                    Some(RestoreStatus::Pending | RestoreStatus::Running) => {
+                                        ("—", MUTED)
+                                    }
+                                };
+                                ui.columns(3, |cols| {
+                                    apply_stat_card(
+                                        &mut cols[0],
+                                        &job.done_count.to_string(),
+                                        "Применено",
+                                        GREEN,
+                                    );
+                                    apply_stat_card(
+                                        &mut cols[1],
+                                        &job.failed_count.to_string(),
+                                        "Ошибок",
+                                        if job.failed_count > 0 { RED } else { MUTED },
+                                    );
+                                    apply_stat_card(
+                                        &mut cols[2],
+                                        restore_value,
+                                        "Точка восстановления",
+                                        restore_color,
+                                    );
+                                });
+                                if let Some(RestoreStatus::Failed(e)) = &job.restore {
+                                    ui.add_space(8.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Точка восстановления не создана: {}",
+                                                e
+                                            ))
+                                            .size(11.5)
+                                            .color(YELLOW),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add_space(12.0);
+                                let problems_exist = job.failed_count > 0 || skipped_count > 0;
+                                if !problems_exist && !show_all {
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(26, 30, 42))
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(12, 9))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(regular::CHECK_CIRCLE)
+                                                        .font(widgets::icon_font(15.0))
+                                                        .color(GREEN),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Все выбранные изменения применены.",
+                                                    )
+                                                    .size(12.5)
+                                                    .color(MUTED),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let btn = egui::Button::new(
+                                                            RichText::new("Показать изменения")
+                                                                .size(11.5)
+                                                                .color(ACCENT_LIGHT),
+                                                        )
+                                                        .fill(Color32::TRANSPARENT)
+                                                        .stroke(Stroke::NONE)
+                                                        .corner_radius(CornerRadius::same(6));
+                                                        if ui.add(btn).clicked() {
+                                                            toggle_show_all = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        let heading = if show_all {
+                                            "Все изменения"
+                                        } else if job.failed_count > 0 && skipped_count > 0 {
+                                            "Ошибки и пропущенные пункты"
+                                        } else if job.failed_count > 0 {
+                                            "Ошибки"
+                                        } else {
+                                            "Пропущенные пункты"
+                                        };
+                                        ui.label(
+                                            RichText::new(heading)
+                                                .font(font_bold(12.5))
+                                                .color(TEXT),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let btn = egui::Button::new(
+                                                RichText::new("Скрыть успешные")
+                                                    .size(11.5)
+                                                    .color(ACCENT_LIGHT),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(6));
+                                            if show_all && ui.add(btn).clicked() {
+                                                toggle_show_all = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    ScrollArea::vertical()
+                                        .id_salt("apply_modal_result")
+                                        .max_height(230.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            for item in &job.items {
+                                                let is_problem = matches!(
+                                                    item.status,
+                                                    ApplyStatus::Failed(_)
+                                                ) || (skipped_count > 0
+                                                    && matches!(item.status, ApplyStatus::Waiting));
+                                                if show_all || is_problem {
+                                                    apply_item_row(ui, item, true);
+                                                    ui.add_space(6.0);
+                                                }
+                                            }
+                                        });
+                                }
+                            }
+                        });
+
+                    // ---------- Нижняя панель ----------
+                    Frame::new()
+                        .fill(Color32::from_rgb(17, 20, 27))
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            sw: 17,
+                            ne: 0,
+                            se: 17,
+                        })
+                        .inner_margin(Margin {
+                            left: 20,
+                            right: 20,
+                            top: 12,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if running {
+                                let remaining =
+                                    total.saturating_sub(job.done_count + job.failed_count);
+                                ui.horizontal(|ui| {
+                                    let mut parts = vec![format!("Осталось: {}", remaining)];
+                                    if job.failed_count > 0 {
+                                        parts.push(format!("Ошибок: {}", job.failed_count));
+                                    }
+                                    ui.label(
+                                        RichText::new(parts.join(" · "))
+                                            .size(11.5)
+                                            .color(MUTED),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if job.cancelled {
+                                            ui.label(
+                                                RichText::new("Остановка после текущего…")
+                                                    .size(12.0)
+                                                    .color(YELLOW),
+                                            );
+                                        } else {
+                                            let stop_btn = egui::Button::new(
+                                                RichText::new("Остановить после текущего")
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::new(1.0, LINE))
+                                            .corner_radius(CornerRadius::same(8));
+                                            if ui.add(stop_btn).clicked() {
+                                                request_cancel = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            } else if reboot_needed {
+                                Frame::new()
+                                    .fill(Color32::from_rgb(52, 40, 22))
+                                    .stroke(Stroke::new(1.0, tint(YELLOW, 120)))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(regular::POWER)
+                                                    .font(widgets::icon_font(15.0))
+                                                    .color(YELLOW),
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Чтобы изменения вступили в силу, перезагрузите компьютер.",
+                                                )
+                                                .size(12.5)
+                                                .color(TEXT),
+                                            );
+                                        });
+                                    });
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if !failed_jobs.is_empty() {
+                                        let retry_btn = egui::Button::new(
+                                            RichText::new(format!(
+                                                "Повторить ошибки ({})",
+                                                failed_jobs.len()
+                                            ))
+                                            .size(12.5)
+                                            .color(TEXT),
+                                        )
+                                        .fill(Color32::from_rgb(30, 35, 50))
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if ui.add(retry_btn).clicked() {
+                                            retry_failed = true;
+                                        }
+                                    }
+                                    if job.failed_count == 0 && !skipped_jobs.is_empty() {
+                                        let resume_btn = egui::Button::new(
+                                            RichText::new(format!(
+                                                "Применить оставшиеся ({})",
+                                                skipped_jobs.len()
+                                            ))
+                                            .size(12.5)
+                                            .color(TEXT),
+                                        )
+                                        .fill(Color32::from_rgb(30, 35, 50))
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if ui.add(resume_btn).clicked() {
+                                            resume_skipped = true;
+                                        }
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let reboot_btn = egui::Button::new(
+                                            RichText::new(format!(
+                                                "{}  Перезагрузить сейчас",
+                                                regular::POWER
+                                            ))
+                                            .font(font_bold(12.5))
+                                            .color(Color32::from_rgb(24, 22, 16)),
+                                        )
+                                        .fill(YELLOW)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgb(253, 224, 71),
+                                        ))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if ui.add_sized([186.0, 36.0], reboot_btn).clicked() {
+                                            reboot = true;
+                                        }
+                                        let later_btn = egui::Button::new(
+                                            RichText::new("Позже").size(12.5).color(TEXT),
+                                        )
+                                        .fill(Color32::from_rgb(30, 35, 50))
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if ui.add_sized([88.0, 36.0], later_btn).clicked() {
+                                            close = true;
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if !failed_jobs.is_empty() {
+                                        let retry_btn = egui::Button::new(
+                                            RichText::new(format!(
+                                                "Повторить ошибки ({})",
+                                                failed_jobs.len()
+                                            ))
+                                            .size(12.5)
+                                            .color(TEXT),
+                                        )
+                                        .fill(Color32::from_rgb(30, 35, 50))
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if ui.add_sized([170.0, 36.0], retry_btn).clicked() {
+                                            retry_failed = true;
+                                        }
+                                    } else if !skipped_jobs.is_empty() {
+                                        let resume_btn = egui::Button::new(
+                                            RichText::new("Применить оставшиеся")
+                                                .size(12.5)
+                                                .color(TEXT),
+                                        )
+                                        .fill(Color32::from_rgb(30, 35, 50))
+                                        .stroke(Stroke::new(1.0, LINE))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if ui.add_sized([170.0, 36.0], resume_btn).clicked() {
+                                            resume_skipped = true;
+                                        }
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let ok_btn = egui::Button::new(
+                                            RichText::new("Готово")
+                                                .font(font_bold(13.0))
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                                        .corner_radius(CornerRadius::same(9));
+                                        if ui.add_sized([124.0, 36.0], ok_btn).clicked() {
+                                            close = true;
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                });
+
+            // Esc / клик по подложке закрывают окно только после завершения.
+            let should_close = response.should_close();
+            if finished && should_close {
+                close = true;
+            }
+        }
+
+        if request_cancel {
+            if let Some(job) = &mut self.apply_job {
+                job.cancelled = true;
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if toggle_show_all {
+            if let Some(job) = &mut self.apply_job {
+                job.show_all = !job.show_all;
+            }
+        }
+        if retry_failed {
+            self.apply_job = None;
+            if !failed_jobs.is_empty() {
+                self.start_apply_job(failed_jobs, false);
+            }
+        } else if resume_skipped {
+            self.apply_job = None;
+            if !skipped_jobs.is_empty() {
+                self.start_apply_job(skipped_jobs, false);
+            }
+        } else if reboot {
             // По решению пользователя перезагружаем сразу, без дополнительного подтверждения.
             self.apply_job = None;
             if let Err(e) = sys::reboot_pc() {
@@ -7427,9 +9751,11 @@ impl App {
             self.uninstall_busy = Some(app.name.clone());
             self.set_toast(format!("Выпиливание «{}»…", app.name), false);
             let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
             thread::spawn(move || {
                 let report = uninstall::remove_app(&app);
                 let _ = tx.send(Msg::UninstallDone(report));
+                ctx.request_repaint();
             });
         }
         if close {
@@ -7877,18 +10203,22 @@ impl App {
     }
 
     fn toast_overlay(&mut self, ctx: &egui::Context) {
-        let Some((text, at, err)) = self.toast.clone() else {
-            return;
-        };
-        if at.elapsed() > Duration::from_secs(5) {
-            self.toast = None;
+        if let Some((_, at, _)) = self.toast.as_ref() {
+            if at.elapsed() > Duration::from_secs(5) {
+                self.toast = None;
+                return;
+            }
+        } else {
             return;
         }
+        let Some((text, _, err)) = self.toast.as_ref() else {
+            return;
+        };
         egui::Area::new(egui::Id::unique("myboost_toast"))
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-22.0, -18.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let (bg, border) = if err {
+                let (bg, border) = if *err {
                     (Color32::from_rgb(70, 26, 34), RED)
                 } else {
                     (Color32::from_rgb(22, 54, 46), GREEN)
@@ -7900,13 +10230,23 @@ impl App {
                     .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         ui.set_max_width(520.0);
-                        ui.label(RichText::new(text).size(13.5).color(Color32::WHITE));
+                        ui.label(RichText::new(text.as_str()).size(13.5).color(Color32::WHITE));
                     });
             });
     }
 }
 
 impl eframe::App for App {
+    /// При свёрнутом в трей окне eframe не вызывает `ui`, но продолжает
+    /// вызывать `logic` по запросу перерисовки — обрабатываем сообщения здесь,
+    /// чтобы не терять результаты фоновых задач.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let visible = ctx.input(|i| i.viewport().visible().unwrap_or(true));
+        if !visible {
+            self.pump(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
@@ -7942,6 +10282,7 @@ impl eframe::App for App {
                     page_title(self.page),
                     page_icon(self.page),
                     &self.logo_tex,
+                    self.tray.is_some(),
                 );
             });
 
@@ -7974,7 +10315,7 @@ impl eframe::App for App {
                             "Состояние компьютера в реальном времени · v{}",
                             env!("CARGO_PKG_VERSION")
                         );
-                        self.header(ui, "Главная", &home_subtitle);
+                        self.home_header(ui, "Главная", &home_subtitle);
                         self.home(ui);
                     }
                     Page::Tweaks => {
@@ -8081,5 +10422,41 @@ mod menu_order_tests {
                 "Другое",
             ]
         );
+    }
+
+    #[test]
+    fn category_layout_covers_all_tweaks() {
+        let mut seen: Vec<&'static str> = Vec::new();
+        for (cat, groups) in CATEGORY_LAYOUT {
+            assert!(
+                TWEAK_CATS.iter().any(|(c, _)| c == cat),
+                "категории нет в меню: {}",
+                cat
+            );
+            for (heading, titles) in *groups {
+                assert!(!heading.is_empty());
+                assert!(!titles.is_empty(), "пустая группа: {}", heading);
+                for title in *titles {
+                    assert!(!seen.contains(title), "твик указан дважды: {}", title);
+                    seen.push(title);
+                    let t = tweaks::TWEAKS
+                        .iter()
+                        .find(|t| t.title == *title)
+                        .unwrap_or_else(|| panic!("твик не найден: {}", title));
+                    assert!(
+                        t.in_cat(cat),
+                        "{}: должен быть в категории {}, а не {:?}",
+                        title,
+                        cat,
+                        t.cats
+                    );
+                }
+            }
+        }
+        for t in tweaks::TWEAKS {
+            assert!(seen.contains(&t.title), "твик не разложен: {}", t.title);
+        }
+        assert_eq!(seen.len(), tweaks::TWEAKS.len());
+        assert_eq!(tweak_layout_order().len(), tweaks::TWEAKS.len());
     }
 }

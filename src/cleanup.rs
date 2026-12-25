@@ -555,6 +555,34 @@ pub fn process_display(name: &str) -> &str {
 
 /// Сравнение имени файла с маской без учёта регистра (`*` — любая строка, `?` — символ).
 pub fn wildcard_match(text: &str, pattern: &str) -> bool {
+    // Быстрый путь без аллокаций для ASCII-имён и масок (почти все файлы и все маски каталога).
+    if text.is_ascii() && pattern.is_ascii() {
+        let t = text.as_bytes();
+        let p = pattern.as_bytes();
+        let (mut ti, mut pi) = (0usize, 0usize);
+        let mut star: Option<usize> = None;
+        let mut mark = 0usize;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+                ti += 1;
+                pi += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
@@ -621,7 +649,8 @@ fn walk_collect(
                 walk_collect(&path, masks, cutoff, recursive, out);
             }
         } else if ft.is_file() {
-            let name = e.file_name().to_string_lossy().to_string();
+            let fname = e.file_name();
+            let name = fname.to_string_lossy();
             if masks_match(&name, masks) {
                 if let Ok(meta) = e.metadata() {
                     if old_enough(&meta, cutoff) {
@@ -660,6 +689,63 @@ fn collect_matching_with(
 
 fn collect_matching_files(path: &Path, def: &CleanupDef) -> Vec<(PathBuf, u64)> {
     collect_matching_with(path, def.masks, def.min_age_days, def.recursive)
+}
+
+/// Обход каталога с подсчётом подходящих файлов без сбора путей и имён в память.
+fn walk_stats(
+    dir: &Path,
+    masks: &[&str],
+    cutoff: Option<SystemTime>,
+    recursive: bool,
+    bytes: &mut u64,
+    files: &mut u64,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if recursive {
+                walk_stats(&e.path(), masks, cutoff, recursive, bytes, files);
+            }
+        } else if ft.is_file() {
+            let fname = e.file_name();
+            let name = fname.to_string_lossy();
+            if masks_match(&name, masks) {
+                if let Ok(meta) = e.metadata() {
+                    if old_enough(&meta, cutoff) {
+                        *bytes += meta.len();
+                        *files += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// (байты, количество файлов) по правилам очистки — без аллокаций под пути.
+fn matching_stats(path: &Path, def: &CleanupDef) -> (u64, u64) {
+    let cutoff = age_cutoff(def.min_age_days);
+    if path.is_file() {
+        if let Ok(meta) = path.metadata() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if masks_match(&name, def.masks) && old_enough(&meta, cutoff) {
+                return (meta.len(), 1);
+            }
+        }
+    } else if path.is_dir() {
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        walk_stats(path, def.masks, cutoff, def.recursive, &mut bytes, &mut files);
+        return (bytes, files);
+    }
+    (0, 0)
 }
 
 fn dir_size_files(dir: &Path) -> (u64, u64) {
@@ -1114,7 +1200,10 @@ fn resolve_targets(id: &str) -> Vec<PathBuf> {
 //  Сканирование
 // ============================================================
 
-pub fn scan_item(def: &CleanupDef) -> ItemScan {
+fn scan_item_with_running(
+    def: &CleanupDef,
+    running: Option<&HashSet<String>>,
+) -> ItemScan {
     let targets = resolve_targets(def.id);
     let mut stats: Vec<TargetStat> = Vec::new();
     let mut total_bytes = 0u64;
@@ -1137,9 +1226,7 @@ pub fn scan_item(def: &CleanupDef) -> ItemScan {
         }
         _ => {
             for t in targets {
-                let matched = collect_matching_files(&t, def);
-                let bytes: u64 = matched.iter().map(|(_, len)| *len).sum();
-                let n = matched.len() as u64;
+                let (bytes, n) = matching_stats(&t, def);
                 let is_dir = t.is_dir();
                 stats.push(TargetStat {
                     path: t.to_string_lossy().to_string(),
@@ -1156,7 +1243,14 @@ pub fn scan_item(def: &CleanupDef) -> ItemScan {
     let blocked = if def.processes.is_empty() {
         None
     } else {
-        let running = sys::running_process_names();
+        let owned;
+        let running = match running {
+            Some(r) => r,
+            None => {
+                owned = sys::running_process_names();
+                &owned
+            }
+        };
         def.processes
             .iter()
             .find(|p| running.contains(**p))
@@ -1173,8 +1267,12 @@ pub fn scan_item(def: &CleanupDef) -> ItemScan {
 }
 
 pub fn scan_all() -> CleanupScan {
+    let running = sys::running_process_names();
     CleanupScan {
-        items: CATALOG.iter().map(scan_item).collect(),
+        items: CATALOG
+            .iter()
+            .map(|d| scan_item_with_running(d, Some(&running)))
+            .collect(),
     }
 }
 
