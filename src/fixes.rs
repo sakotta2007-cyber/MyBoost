@@ -52,6 +52,86 @@ impl FixCategory {
     }
 }
 
+/// Подвкладки раздела «Исправления».
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FixesTab {
+    Found,
+    All,
+}
+
+/// Сортировка карточек на вкладке «Исправления».
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FixSort {
+    Priority,
+    Name,
+    Category,
+    Status,
+}
+
+impl FixSort {
+    pub const ALL: [FixSort; 4] = [
+        FixSort::Priority,
+        FixSort::Name,
+        FixSort::Category,
+        FixSort::Status,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FixSort::Priority => "По важности",
+            FixSort::Name => "По названию",
+            FixSort::Category => "По категории",
+            FixSort::Status => "Сначала найденные",
+        }
+    }
+}
+
+fn cat_order(c: FixCategory) -> usize {
+    FixCategory::ALL
+        .iter()
+        .position(|x| *x == c)
+        .unwrap_or(usize::MAX)
+}
+
+/// Отбор и сортировка карточек для текущей подвкладки, категории и сортировки.
+/// Используется в UI (`fixes_page`) и покрывается юнит-тестами.
+pub fn list(
+    tab: FixesTab,
+    cat: Option<FixCategory>,
+    sort: FixSort,
+    found: &[FoundFix],
+) -> Vec<&'static FixDef> {
+    let mut items: Vec<&'static FixDef> = match tab {
+        FixesTab::Found => found.iter().map(|f| f.def).collect(),
+        FixesTab::All => FIXES.iter().collect(),
+    };
+    if let Some(c) = cat {
+        items.retain(|d| d.category == c);
+    }
+    match sort {
+        FixSort::Priority => items.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.title.cmp(b.title))
+        }),
+        FixSort::Name => items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+        FixSort::Category => items.sort_by(|a, b| {
+            cat_order(a.category)
+                .cmp(&cat_order(b.category))
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.title.cmp(b.title))
+        }),
+        FixSort::Status => items.sort_by(|a, b| {
+            let fa = found.iter().any(|f| f.def.id == a.id);
+            let fb = found.iter().any(|f| f.def.id == b.id);
+            fb.cmp(&fa)
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.title.cmp(b.title))
+        }),
+    }
+    items
+}
+
 pub struct FixDef {
     pub id: &'static str,
     /// Код исправления в BoosterX (`WB...`).
@@ -854,22 +934,17 @@ fn apply_wsl3() -> Result<String, String> {
 // ---------- 11. Восстановление удалённого рабочего стола (WBMSTSC) ----------
 
 fn apply_mstsc() -> Result<String, String> {
+    // BoosterX (WBMSTSC) пытается включить компонент DISM
+    // "Microsoft-RemoteDesktopConnection", но на Windows 10/11 Client такого
+    // компонента нет (DISM возвращает 0x800f080c). Включаем RDP штатным для
+    // клиентских Windows способом: fDenyTSConnections = 0 + службы RDP.
+    sys::reg_set_u32(
+        Hive::Hklm,
+        "SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
+        "fDenyTSConnections",
+        0,
+    )?;
     let mut notes: Vec<String> = Vec::new();
-    match sys::run_hidden(
-        "dism.exe",
-        &[
-            "/Online",
-            "/Enable-Feature",
-            "/FeatureName:Microsoft-RemoteDesktopConnection",
-            "/NoRestart",
-        ],
-    ) {
-        Ok((true, _)) => notes.push("компонент RDP включён".to_string()),
-        Ok((false, _)) => {
-            notes.push("DISM не включил компонент (возможно, он недоступен в редакции Windows)".into())
-        }
-        Err(e) => return Err(e),
-    }
     for svc in ["RDPDR", "TermService", "UmRdpService"] {
         if svc_exists(svc) {
             if let Err(e) = set_svc_start(svc, 3) {
@@ -882,7 +957,14 @@ fn apply_mstsc() -> Result<String, String> {
             start_svc(svc);
         }
     }
-    Ok(format!("Удалённый рабочий стол восстановлен ({}).", notes.join("; ")))
+    if notes.is_empty() {
+        Ok("Удалённый рабочий стол включён: fDenyTSConnections = 0, службы RDPDR/TermService/UmRdpService переведены в ручной запуск и запущены.".into())
+    } else {
+        Ok(format!(
+            "Удалённый рабочий стол включён (fDenyTSConnections = 0), замечания: {}.",
+            notes.join("; ")
+        ))
+    }
 }
 
 // ---------- 12. Устройства Bluetooth Hands-Free (WBBluetoothHandsFree) ----------
@@ -1465,8 +1547,8 @@ pub const FIXES: &[FixDef] = &[
         category: FixCategory::Network,
         priority: 4,
         title: "Восстановить удалённый рабочий стол (RDP)",
-        description: "Компонент «Подключение к удалённому рабочему столу» или службы RDP отключены.",
-        fix_note: "Включаем компонент Microsoft-RemoteDesktopConnection через DISM, возвращаем службам RDPDR, TermService, UmRdpService ручной запуск и запускаем TermService/UmRdpService.",
+        description: "Удалённый рабочий стол запрещён политикой fDenyTSConnections или службы RDP отключены.",
+        fix_note: "Ставим fDenyTSConnections = 0 (разрешаем RDP), возвращаем службам RDPDR, TermService, UmRdpService ручной запуск и запускаем TermService/UmRdpService. Без DISM-компонента, которого нет в Windows 10/11 Client.",
         check: None,
         apply: apply_mstsc,
     },
@@ -1518,10 +1600,132 @@ mod tests {
         for f in FIXES {
             assert!(seen.insert(f.id), "повторяется id {}", f.id);
             assert!(!f.title.is_empty() && !f.description.is_empty() && !f.fix_note.is_empty());
+            assert!(FixCategory::ALL.contains(&f.category));
+            assert!(find(f.id).is_some());
+            println!(
+                "{} [{}, приоритет {}] проверка={} — {}",
+                f.id,
+                f.category.label(),
+                f.priority,
+                if f.check.is_some() { "да" } else { "нет" },
+                f.title
+            );
+        }
+        for cat in FixCategory::ALL {
+            assert!(!cat.label().is_empty() && !cat.icon().is_empty());
         }
         let found = scan();
         for f in &found {
             println!("найдено: {} — {}", f.def.id, f.detail);
         }
+    }
+
+    #[test]
+    fn helpers_work() {
+        assert_eq!(hex_bytes("0000000000010000").len(), 8);
+        assert_eq!(hex_bytes("00aB").as_slice(), &[0x00, 0xAB]);
+        assert_eq!(hex_bytes("").len(), 0);
+        assert_eq!(start_label(Some(2)), "автозапуск");
+        assert_eq!(start_label(Some(3)), "вручную");
+        assert_eq!(start_label(Some(4)), "отключена");
+        assert_eq!(start_label(Some(9)), "код 9");
+        assert_eq!(start_label(None), "не задан");
+        // Все ассеты встроены и не пустые.
+        assert!(APPXFIXER_PS1.len() > 1000);
+        assert!(STORE_REPAIR_PS1.len() > 10000);
+        assert!(DEFENDER_ENABLE_BAT.len() > 10000);
+    }
+
+    /// Проверка записи REG_BINARY/REG_SZ на изолированном ключе IFEO vgc.exe:
+    /// выполняется только если Vanguard не установлен и ключа ещё нет; после
+    /// проверки ключ удаляется.
+    #[test]
+    fn vanguard_cfg_roundtrip_when_safe() {
+        if vanguard_installed() || sys::reg_key_exists(Hive::Hklm, vanguard_ifeo()) {
+            return;
+        }
+        apply_vanguard_cfg().expect("apply_vanguard_cfg");
+        assert_eq!(
+            sys::reg_get_binary(Hive::Hklm, vanguard_ifeo(), "MitigationOptions").as_deref(),
+            Some(hex_bytes(VANGUARD_MITIGATION).as_slice())
+        );
+        assert_eq!(
+            sys::reg_get_str(Hive::Hklm, vanguard_ifeo(), "EAFModules").as_deref(),
+            Some("")
+        );
+        sys::reg_delete_key_all(Hive::Hklm, vanguard_ifeo()).expect("cleanup vgc IFEO");
+        assert!(!sys::reg_key_exists(Hive::Hklm, vanguard_ifeo()));
+    }
+
+    #[test]
+    fn filtering_and_sorting_work() {
+        let found = scan();
+        // «Все» без фильтра — весь каталог.
+        let all = list(FixesTab::All, None, FixSort::Priority, &found);
+        assert_eq!(all.len(), FIXES.len());
+        for w in all.windows(2) {
+            assert!(w[0].priority <= w[1].priority, "сортировка по важности нарушена");
+        }
+        // Фильтр по каждой категории.
+        for cat in FixCategory::ALL {
+            let part = list(FixesTab::All, Some(cat), FixSort::Priority, &found);
+            assert!(part.iter().all(|d| d.category == cat));
+            assert_eq!(
+                part.len(),
+                FIXES.iter().filter(|d| d.category == cat).count()
+            );
+        }
+        // По названию — алфавитный порядок.
+        let by_name = list(FixesTab::All, None, FixSort::Name, &found);
+        for w in by_name.windows(2) {
+            assert!(w[0].title.to_lowercase() <= w[1].title.to_lowercase());
+        }
+        // По категории — неубывание номера категории.
+        let by_cat = list(FixesTab::All, None, FixSort::Category, &found);
+        for w in by_cat.windows(2) {
+            assert!(cat_order(w[0].category) <= cat_order(w[1].category));
+        }
+        // «Найденные» — только найденные, пустой список при отсутствии находок.
+        let found_only = list(FixesTab::Found, None, FixSort::Priority, &found);
+        assert_eq!(found_only.len(), found.len());
+        assert!(found_only.iter().all(|d| found.iter().any(|f| f.def.id == d.id)));
+        assert!(list(FixesTab::Found, None, FixSort::Priority, &[]).is_empty());
+        // «Сначала найденные»: если что-то найдено, первый элемент — найденный.
+        if !found.is_empty() {
+            let by_status = list(FixesTab::All, None, FixSort::Status, &found);
+            assert!(found.iter().any(|f| f.def.id == by_status[0].id));
+            // Последний элемент при неполном покрытии не найден (если есть ненайденные).
+            if found.len() < FIXES.len() {
+                let last = by_status.last().unwrap();
+                assert!(!found.iter().any(|f| f.def.id == last.id));
+            }
+        }
+        // Синтетическая находка для проверки сортировки независимо от системы.
+        let target = &FIXES[FIXES.len() - 1];
+        let fake = vec![FoundFix {
+            def: target,
+            detail: "тест".into(),
+        }];
+        let by_status = list(FixesTab::All, None, FixSort::Status, &fake);
+        assert_eq!(by_status[0].id, target.id);
+        assert_eq!(by_status.len(), FIXES.len());
+    }
+
+    /// Проверка запуска PowerShell от SYSTEM через временную задачу (тот же
+    /// механизм, которым запускается appxfixer.ps1) — только под администратором.
+    #[test]
+    fn system_script_runner_works() {
+        if !sys::is_elevated() {
+            println!("пропущено: нет прав администратора");
+            return;
+        }
+        let out = run_ps_script_as_system(
+            "Write-Output ('val=' + $args[0])",
+            Some("C:\\Test Path\\Local"),
+            "selftest",
+            60,
+        )
+        .expect("SYSTEM script runner");
+        assert!(out.contains("val=C:\\Test Path\\Local"), "вывод: {}", out);
     }
 }

@@ -22,6 +22,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular;
 use sys::{StartupSource, SvcAction, SvcInfo, StartupItem, SystemInfo};
+use fixes::{FixSort, FixesTab};
 use uninstall::{AppEntry, UninstallReport};
 
 // ---------- палитра (графит + холодный сине-фиолетовый акцент) ----------
@@ -70,47 +71,6 @@ enum DispatcherTab {
 enum ToolsTab {
     Cleanup,
     Uninstall,
-}
-
-/// Подвкладки раздела «Исправления».
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FixesTab {
-    Found,
-    All,
-}
-
-/// Сортировка карточек на вкладке «Исправления».
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FixSort {
-    Priority,
-    Name,
-    Category,
-    Status,
-}
-
-impl FixSort {
-    const ALL: [FixSort; 4] = [
-        FixSort::Priority,
-        FixSort::Name,
-        FixSort::Category,
-        FixSort::Status,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            FixSort::Priority => "По важности",
-            FixSort::Name => "По названию",
-            FixSort::Category => "По категории",
-            FixSort::Status => "Сначала найденные",
-        }
-    }
-}
-
-fn fix_cat_order(c: fixes::FixCategory) -> usize {
-    fixes::FixCategory::ALL
-        .iter()
-        .position(|x| *x == c)
-        .unwrap_or(usize::MAX)
 }
 
 const NAV: [(Page, &str, &str); 6] = [
@@ -5646,41 +5606,12 @@ impl App {
         let scanning = self.fix_scan_busy;
         let busy_id = self.fix_busy;
 
-        let mut items: Vec<&'static fixes::FixDef> = if show_found {
-            self.found_fixes.iter().map(|f| f.def).collect()
-        } else {
-            fixes::FIXES.iter().collect()
-        };
-        if let Some(cat) = cat_filter {
-            items.retain(|d| d.category == cat);
-        }
+        let items = fixes::list(self.fixes_tab, cat_filter, sort, &self.found_fixes);
         let found_map: HashMap<&'static str, String> = self
             .found_fixes
             .iter()
             .map(|f| (f.def.id, f.detail.clone()))
             .collect();
-        match sort {
-            FixSort::Priority => items.sort_by(|a, b| {
-                a.priority
-                    .cmp(&b.priority)
-                    .then_with(|| a.title.cmp(b.title))
-            }),
-            FixSort::Name => items.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-            FixSort::Category => items.sort_by(|a, b| {
-                fix_cat_order(a.category)
-                    .cmp(&fix_cat_order(b.category))
-                    .then_with(|| a.priority.cmp(&b.priority))
-                    .then_with(|| a.title.cmp(b.title))
-            }),
-            FixSort::Status => items.sort_by(|a, b| {
-                let fa = found_map.contains_key(a.id);
-                let fb = found_map.contains_key(b.id);
-                fb.cmp(&fa)
-                    .then_with(|| a.priority.cmp(&b.priority))
-                    .then_with(|| a.title.cmp(b.title))
-            }),
-        }
-
         let mut clicked: Option<&'static str> = None;
         ScrollArea::vertical()
             .id_salt("fixes_scroll")

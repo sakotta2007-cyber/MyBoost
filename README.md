@@ -50,7 +50,7 @@
 | `bluestacks_autostart` | `WBBlueStacks` | Игры | BlueStacks установлен, но запись в `Run\Disabled`, нет в `Run` или задача `BlueStacksHelper_nxt` отключена | Удаляет `Run\Disabled\electron.app.BlueStacks Services`, пишет `Run\... = <путь> --hidden`, включает задачу `BlueStacksHelper_nxt` |
 | `wsl3` | `WBWSL3` | Игры | нет (профилактическое) | DISM: `VirtualMachinePlatform`, `Microsoft-Windows-Subsystem-Linux`, `Microsoft-Hyper-V-All/-Tools-All/...`, `HostGuardian`; `Enable-PnpDevice` для `ROOT\CompositeBus`, `umbus`, `vdrvroot`, `NdisVirtualBus`; нужна перезагрузка |
 | `eac_vbs` | `WBPatchedWindowsLoaderEAC` | Безопасность | нет (профилактическое) | `DeviceGuard\EnableVirtualizationBasedSecurity = 1`, `DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity\Enabled = 1`; нужна перезагрузка |
-| `mstsc` | `WBMSTSC` | Сеть | нет (профилактическое) | DISM `Microsoft-RemoteDesktopConnection`; `RDPDR`/`TermService`/`UmRdpService` → ручной запуск; запуск `TermService` и `UmRdpService` |
+| `mstsc` | `WBMSTSC` | Сеть | нет (профилактическое) | `Terminal Server\fDenyTSConnections = 0` (разрешаем RDP), `RDPDR`/`TermService`/`UmRdpService` → ручной запуск, запуск `TermService` и `UmRdpService`; DISM-компонент не используется (см. ниже) |
 | `sfc_scan` | `WB0x80004002` | Система | нет (профилактическое) | `sfc.exe /scannow` (скрыто, в фоне; может идти 5–15 минут) |
 | `night_light_reset` | `WBNightLightFix2` | Система | нет (профилактическое) | Записывает стандартные `Data`-блобы `BlueLightDefault.bat` в `HKCU\...\CloudStore\...\bluelightreduction*` (сбрасывает настройки ночного света) |
 
@@ -67,9 +67,17 @@
 - **Bluetooth**: BoosterX делает WMI-запрос и `InvokeMethod("Disable")`; MyBoost делает то же через `Get-CimInstance` + `Invoke-CimMethod Disable`.
 - **Магазин/AppX**: скрипты `Repair-MicrosoftStore.ps1` и `appxfixer.ps1` взяты из BoosterX без изменений (`assets/fixes/`). `appxfixer.ps1` в оригинале требует SYSTEM и спрашивает имя папки пользователя через `Read-Host` (в фоне это зависло бы) — MyBoost запускает его от SYSTEM через временную задачу планировщика и передаёт `%LOCALAPPDATA%` аргументом, поэтому вопрос не задаётся. `Repair-MicrosoftStore.ps1` запускается от администратора (MyBoost уже с правами админа) с `-SkipLaunchCheck`, поэтому не открывает Магазин.
 - **Store install**: BoosterX `WBMicrosoftStoreInstall` перед `WSReset.exe -i` запускает тот же агрессивный `Updates\enable.bat`; MyBoost использует безопасное восстановление Центра обновления.
+- **RDP (WBMSTSC)**: BoosterX запускает `dism /Online /Enable-Feature /FeatureName:Microsoft-RemoteDesktopConnection` — но на Windows 10/11 Client такого компонента нет (проверено на этой машине: `dism /Get-FeatureInfo` вернул `0x800f080c`), то есть исправление BoosterX там просто падает. MyBoost включает удалённый рабочий стол штатным клиентским способом: `fDenyTSConnections = 0` в `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` + службы `RDPDR`/`TermService`/`UmRdpService` в ручной запуск и запуск.
 - **Общее**: в BoosterX большинство встроенных `WB...` показываются всегда (без проверки), а `WB25022503` и `WB0x80070005` — два одинаковых запуска `FixTemp.bat`. В MyBoost проверки есть у 11 исправлений (остальные — профилактические в «Все исправления»), дубль объединён. Динамические `WillBrake`-исправления BoosterX (автооткат его твиков) не переносились.
 
-Проверка: `cargo test fixes::tests::catalog_ids_unique_and_scan_runs` — вызывает `fixes::scan()` и печатает найденные id.
+Проверка (что реально прогонялось):
+
+- `cargo test fixes::tests::` — 5 тестов: `catalog_ids_unique_and_scan_runs` (уникальные id, категории, `find`, `scan()` на этой машине находит 5 проблем), `helpers_work` (hex-парсер, подписи типов запуска, встроенные ассеты), `filtering_and_sorting_work` (все 4 сортировки, фильтр по каждой категории, «Найденные»/«Все», синтетическая находка), `vanguard_cfg_roundtrip_when_safe` (реальная запись `REG_BINARY`/`REG_SZ` в изолированный ключ IFEO vgc.exe с последующим удалением — выполняется только если Vanguard не установлен), `system_script_runner_works` (реальный запуск PowerShell от SYSTEM через временную задачу с аргументом, содержащим пробел — тот же механизм, что у `appx_fix`).
+- Синтаксис `Repair-MicrosoftStore.ps1` и `appxfixer.ps1` проверен `System.Management.Automation.Language.Parser` (0 ошибок); `Repair-MicrosoftStore.ps1 -DiagnoseOnly` реально запущен — скрипт отработал и записал отчёт (код 2 = Store на этой машине отсутствует/повреждён, это ожидаемо).
+- `dism /Get-FeatureInfo` в режиме только чтения: все 10 компонентов WSL/Hyper-V доступны на этой Windows; `Microsoft-RemoteDesktopConnection` отсутствует → `mstsc` переделан на `fDenyTSConnections`.
+- Проверено наличие всех внешних команд (`sfc`, `dism`, `WSReset`, `whoami`, `takeown`, `icacls`, `schtasks`, `powershell`, `cmd`, `sc`, `pnputil`), командлета `Enable-PnpDevice`, путей `C:\Program Files\WindowsApps` и `%LOCALAPPDATA%\Packages`.
+- Приложение собрано (`cargo build --release` без предупреждений), запущено — окно создаётся.
+- Тяжёлые/изменяющие систему `apply` (SFC, WSL3, установка/починка Store, appxfixer, включение Defender/RDP, смена прав TEMP) намеренно не запускались автоматически, чтобы не менять систему без нажатия кнопки; их зависимости и скрипты проверены отдельно. Остальные `apply` используют те же проверенные примитивы (`sc`, реестр, `run_hidden`/`run_status`).
 
 ## Кнопка «УСКОРИТЬ СИСТЕМУ» (BOOST)
 
