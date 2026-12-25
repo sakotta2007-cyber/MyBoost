@@ -103,31 +103,14 @@ impl FixView {
     }
 }
 
-/// Сортировка карточек на вкладке «Исправления».
+/// Внутренняя сортировка карточек (в UI выбор сортировки убран).
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FixSort {
     Priority,
     Name,
     Category,
     Status,
-}
-
-impl FixSort {
-    pub const ALL: [FixSort; 4] = [
-        FixSort::Priority,
-        FixSort::Name,
-        FixSort::Category,
-        FixSort::Status,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            FixSort::Priority => "По важности",
-            FixSort::Name => "По названию",
-            FixSort::Category => "По категории",
-            FixSort::Status => "Сначала найденные",
-        }
-    }
 }
 
 fn cat_order(c: FixCategory) -> usize {

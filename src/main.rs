@@ -434,7 +434,6 @@ struct App {
     fix_busy: Option<&'static str>,
     /// Выбранный пункт меню «Исправлений»: Возможные проблемы / категория.
     fix_view: FixView,
-    fixes_sort: FixSort,
     /// Раскрытые карточки исправлений (по id).
     fix_expanded: HashSet<&'static str>,
 }
@@ -2512,7 +2511,6 @@ impl App {
             fix_scan_busy: false,
             fix_busy: None,
             fix_view: FixView::Possible,
-            fixes_sort: FixSort::Priority,
             fix_expanded: HashSet::new(),
         };
         app.reload_tweaks();
@@ -5471,7 +5469,6 @@ impl App {
         let right_w = (avail_w - FIX_CAT_W - TWEAK_CAT_GAP).max(260.0);
 
         let selected_view = self.fix_view;
-        let sort_now = self.fixes_sort;
         let scanning = self.fix_scan_busy;
         let busy_id = self.fix_busy;
         let found_map: HashMap<&'static str, String> = self
@@ -5479,7 +5476,7 @@ impl App {
             .iter()
             .map(|f| (f.def.id, f.detail.clone()))
             .collect();
-        let items = fixes::list(selected_view, sort_now, &self.found_fixes);
+        let items = fixes::list(selected_view, FixSort::Priority, &self.found_fixes);
         let expanded = self.fix_expanded.clone();
 
         let counts: Vec<(FixView, usize)> = FIX_MENU_ORDER
@@ -5489,7 +5486,6 @@ impl App {
             .collect();
 
         let mut new_view: Option<FixView> = None;
-        let mut new_sort: Option<FixSort> = None;
         let mut clicked_id: Option<&'static str> = None;
         let mut expand_toggle: Option<&'static str> = None;
         let mut rescan = false;
@@ -5595,27 +5591,7 @@ impl App {
                             ui.label(RichText::new(summary).size(12.0).color(MUTED));
                         });
                     });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            egui::ComboBox::from_id_salt("fixes_sort")
-                                .selected_text(format!(
-                                    "{}  {}",
-                                    regular::ARROWS_DOWN_UP,
-                                    sort_now.label()
-                                ))
-                                .width(176.0)
-                                .show_ui(ui, |ui| {
-                                    for s in FixSort::ALL {
-                                        if ui.selectable_label(sort_now == s, s.label()).clicked() {
-                                            new_sort = Some(s);
-                                        }
-                                    }
-                                });
-                            ui.label(RichText::new("Сортировка:").size(12.0).color(MUTED));
-                        });
-                    });
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
 
                     ScrollArea::vertical()
                         .id_salt(("fixes_scroll", selected_view))
@@ -5877,9 +5853,6 @@ impl App {
         });
         if let Some(v) = new_view {
             self.fix_view = v;
-        }
-        if let Some(s) = new_sort {
-            self.fixes_sort = s;
         }
         if let Some(id) = expand_toggle {
             if self.fix_expanded.contains(id) {
