@@ -85,6 +85,26 @@ pub fn reg_set_str(h: Hive, path: &str, name: &str, val: &str) -> Result<(), Str
         .map_err(|e| format!("реестр {}\\{}: {}", path, name, e))
 }
 
+/// Записывает строку с типом REG_EXPAND_SZ (раскрываемое значение, например `%windir%\...`).
+pub fn reg_set_expand_str(h: Hive, path: &str, name: &str, val: &str) -> Result<(), String> {
+    let (key, _) = root(h)
+        .create_subkey(path)
+        .map_err(|e| format!("реестр {}: {}", path, e))?;
+    let mut bytes = Vec::with_capacity(val.len() + 1);
+    for unit in val.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    key.set_raw_value(
+        name,
+        &RegValue {
+            bytes,
+            vtype: REG_EXPAND_SZ,
+        },
+    )
+    .map_err(|e| format!("реестр {}\\{}: {}", path, name, e))
+}
+
 /// Удаляет значение из ключа. Отсутствие ключа или значения ошибкой не считается.
 pub fn reg_delete_val(h: Hive, path: &str, name: &str) -> Result<(), String> {
     let key = match root(h).open_subkey_with_flags(path, KEY_SET_VALUE) {
