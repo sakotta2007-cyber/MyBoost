@@ -11,7 +11,7 @@ use crate::fixes_catalog::DYN_FIXES;
 use crate::sys::{self, Hive};
 
 /// Категории исправлений (как в BoosterX: 12 категорий, порядок как в меню).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum FixCategory {
     Security,
     Virtualization,
@@ -80,7 +80,7 @@ impl FixCategory {
 }
 
 /// Пункт левого меню вкладки «Исправления» (подвкладки/категории).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum FixView {
     Popular,
     All,

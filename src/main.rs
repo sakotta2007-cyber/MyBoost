@@ -5585,7 +5585,7 @@ impl App {
                     ui.add_space(4.0);
 
                     ScrollArea::vertical()
-                        .id_salt("fixes_scroll")
+                        .id_salt(("fixes_scroll", selected_view))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if items.is_empty() {
