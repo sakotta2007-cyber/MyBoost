@@ -1,62 +1,112 @@
 // Вкладка «Исправления»: диагностика типичных проблем Windows и их исправление.
-// Рецепты взяты из BoosterX 2.4.2.4 (модуль Fixes). Опасные или лишние шаги
-// заменены на более безопасные аналоги — подробности в `fix_note` и README.
+// Базовые рецепты взяты из BoosterX 2.4.2.4 (модуль Fixes), динамические —
+// из его базы служб/твиков (src/fixes_catalog.rs). Опасные шаги заменены
+// на безопасные аналоги — подробности в `fix_note` и README.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::fixes_catalog::DYN_FIXES;
 use crate::sys::{self, Hive};
 
-/// Категории (подвкладки) исправлений.
+/// Категории исправлений (как в BoosterX: 12 категорий, порядок как в меню).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FixCategory {
-    System,
     Security,
+    Virtualization,
+    Display,
+    Other,
+    Audio,
+    Gaming,
     Updates,
-    Store,
-    Games,
-    Network,
+    Applications,
+    Networking,
+    System,
+    Devices,
+    Storage,
 }
 
 impl FixCategory {
-    pub const ALL: [FixCategory; 6] = [
-        FixCategory::System,
+    pub const ALL: [FixCategory; 12] = [
         FixCategory::Security,
+        FixCategory::Virtualization,
+        FixCategory::Display,
+        FixCategory::Other,
+        FixCategory::Audio,
+        FixCategory::Gaming,
         FixCategory::Updates,
-        FixCategory::Store,
-        FixCategory::Games,
-        FixCategory::Network,
+        FixCategory::Applications,
+        FixCategory::Networking,
+        FixCategory::System,
+        FixCategory::Devices,
+        FixCategory::Storage,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            FixCategory::System => "Система",
             FixCategory::Security => "Безопасность",
+            FixCategory::Virtualization => "Виртуализация",
+            FixCategory::Display => "Дисплей",
+            FixCategory::Other => "Другое",
+            FixCategory::Audio => "Звук",
+            FixCategory::Gaming => "Игры",
             FixCategory::Updates => "Обновления",
-            FixCategory::Store => "Магазин",
-            FixCategory::Games => "Игры",
-            FixCategory::Network => "Сеть",
+            FixCategory::Applications => "Программы",
+            FixCategory::Networking => "Сеть",
+            FixCategory::System => "Система",
+            FixCategory::Devices => "Устройства",
+            FixCategory::Storage => "Хранение",
         }
     }
 
     pub fn icon(self) -> &'static str {
         use egui_phosphor::regular as r;
         match self {
-            FixCategory::System => r::GEAR,
             FixCategory::Security => r::SHIELD_CHECK,
+            FixCategory::Virtualization => r::CUBE,
+            FixCategory::Display => r::DESKTOP,
+            FixCategory::Other => r::DOTS_THREE,
+            FixCategory::Audio => r::SPEAKER_HIGH,
+            FixCategory::Gaming => r::GAME_CONTROLLER,
             FixCategory::Updates => r::ARROWS_CLOCKWISE,
-            FixCategory::Store => r::SHOPPING_BAG,
-            FixCategory::Games => r::GAME_CONTROLLER,
-            FixCategory::Network => r::WIFI_HIGH,
+            FixCategory::Applications => r::APP_WINDOW,
+            FixCategory::Networking => r::GLOBE,
+            FixCategory::System => r::GEAR,
+            FixCategory::Devices => r::DEVICES,
+            FixCategory::Storage => r::HARD_DRIVES,
         }
     }
 }
 
-/// Подвкладки раздела «Исправления».
+/// Пункт левого меню вкладки «Исправления» (подвкладки/категории).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FixesTab {
-    Found,
+pub enum FixView {
+    Popular,
     All,
+    Possible,
+    Category(FixCategory),
+}
+
+impl FixView {
+    pub fn label(self) -> String {
+        match self {
+            FixView::Popular => "Популярные".into(),
+            FixView::All => "Все исправления".into(),
+            FixView::Possible => "Возможные проблемы".into(),
+            FixView::Category(c) => c.label().into(),
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        use egui_phosphor::regular as r;
+        match self {
+            FixView::Popular => r::STAR,
+            FixView::All => r::LIST_CHECKS,
+            FixView::Possible => r::WARNING,
+            FixView::Category(c) => c.icon(),
+        }
+    }
 }
 
 /// Сортировка карточек на вкладке «Исправления».
@@ -93,21 +143,117 @@ fn cat_order(c: FixCategory) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Отбор и сортировка карточек для текущей подвкладки, категории и сортировки.
-/// Используется в UI (`fixes_page`) и покрывается юнит-тестами.
-pub fn list(
-    tab: FixesTab,
-    cat: Option<FixCategory>,
-    sort: FixSort,
-    found: &[FoundFix],
-) -> Vec<&'static FixDef> {
-    let mut items: Vec<&'static FixDef> = match tab {
-        FixesTab::Found => found.iter().map(|f| f.def).collect(),
-        FixesTab::All => FIXES.iter().collect(),
-    };
-    if let Some(c) = cat {
-        items.retain(|d| d.category == c);
+/// Значение по умолчанию для параметра реестра из динамического исправления.
+#[derive(Clone, Copy)]
+pub enum RegKind {
+    Delete,
+    U32,
+    Str,
+    ExpandStr,
+    Binary,
+}
+
+#[derive(Clone, Copy)]
+pub struct RegDefault {
+    /// 0 — HKCU, 1 — HKLM.
+    pub hive: u8,
+    pub path: &'static str,
+    pub name: &'static str,
+    pub kind: RegKind,
+    pub value: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub enum FixImpl {
+    Builtin {
+        check: Option<fn() -> Option<String>>,
+        apply: fn() -> Result<String, String>,
+    },
+    Dynamic {
+        services: &'static [(&'static str, u32)],
+        regs: &'static [RegDefault],
+        special: &'static str,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub struct FixDef {
+    pub id: &'static str,
+    /// Код исправления в BoosterX (`WB...`).
+    pub code: &'static str,
+    pub category: FixCategory,
+    /// Меньше — важнее (для сортировки «по важности»).
+    pub priority: u8,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub fix_note: &'static str,
+    pub imp: FixImpl,
+}
+
+impl FixDef {
+    pub fn is_builtin(&self) -> bool {
+        matches!(self.imp, FixImpl::Builtin { .. })
     }
+
+    /// Есть ли у исправления проверка (для статуса «Проверка пройдена» в UI).
+    pub fn has_check(&self) -> bool {
+        match self.imp {
+            FixImpl::Builtin { check, .. } => check.is_some(),
+            FixImpl::Dynamic { .. } => true,
+        }
+    }
+
+    pub fn run_check(&self) -> Option<String> {
+        match self.imp {
+            FixImpl::Builtin { check, .. } => check.and_then(|f| f()),
+            FixImpl::Dynamic {
+                services,
+                regs,
+                special,
+            } => check_dynamic(self, services, regs, special),
+        }
+    }
+
+    pub fn run_apply(&self) -> Result<String, String> {
+        match self.imp {
+            FixImpl::Builtin { apply, .. } => apply(),
+            FixImpl::Dynamic {
+                services,
+                regs,
+                special,
+            } => apply_dynamic(self, services, regs, special),
+        }
+    }
+}
+
+pub struct FoundFix {
+    pub def: &'static FixDef,
+    pub detail: String,
+}
+
+fn is_found(found: &[FoundFix], def: &FixDef) -> bool {
+    found.iter().any(|f| f.def.id == def.id)
+}
+
+/// Сколько карточек в пункте левого меню (для счётчика).
+pub fn view_count(view: FixView, found: &[FoundFix]) -> usize {
+    match view {
+        FixView::Popular => catalog().iter().filter(|d| d.is_builtin()).count(),
+        FixView::All => catalog().len(),
+        FixView::Possible => found.len(),
+        FixView::Category(c) => catalog().iter().filter(|d| d.category == c).count(),
+    }
+}
+
+/// Отбор и сортировка карточек для выбранного пункта меню.
+/// Используется в UI (`fixes_page`) и покрывается юнит-тестами.
+pub fn list(view: FixView, sort: FixSort, found: &[FoundFix]) -> Vec<&'static FixDef> {
+    let mut items: Vec<&'static FixDef> = match view {
+        FixView::Popular => catalog().iter().filter(|d| d.is_builtin()).collect(),
+        FixView::All => catalog().iter().collect(),
+        FixView::Possible => found.iter().map(|f| f.def).collect(),
+        FixView::Category(c) => catalog().iter().filter(|d| d.category == c).collect(),
+    };
     match sort {
         FixSort::Priority => items.sort_by(|a, b| {
             a.priority
@@ -122,37 +268,14 @@ pub fn list(
                 .then_with(|| a.title.cmp(b.title))
         }),
         FixSort::Status => items.sort_by(|a, b| {
-            let fa = found.iter().any(|f| f.def.id == a.id);
-            let fb = found.iter().any(|f| f.def.id == b.id);
+            let fa = is_found(found, a);
+            let fb = is_found(found, b);
             fb.cmp(&fa)
                 .then_with(|| a.priority.cmp(&b.priority))
                 .then_with(|| a.title.cmp(b.title))
         }),
     }
     items
-}
-
-pub struct FixDef {
-    pub id: &'static str,
-    /// Код исправления в BoosterX (`WB...`).
-    pub code: &'static str,
-    pub category: FixCategory,
-    /// Меньше — важнее (для сортировки «по важности»).
-    pub priority: u8,
-    pub title: &'static str,
-    pub description: &'static str,
-    /// Что именно сделает кнопка «Исправить» — простыми словами.
-    pub fix_note: &'static str,
-    /// `Some(проверка)` — исправление появляется во вкладке «Найденные», если
-    /// проверка вернула детали проблемы. `None` — профилактическое исправление,
-    /// доступное всегда (в «Найденные» не попадает).
-    pub check: Option<fn() -> Option<String>>,
-    pub apply: fn() -> Result<String, String>,
-}
-
-pub struct FoundFix {
-    pub def: &'static FixDef,
-    pub detail: String,
 }
 
 const SVC_BASE: &str = "SYSTEM\\CurrentControlSet\\Services\\";
@@ -778,7 +901,7 @@ fn check_security_health() -> Option<String> {
     let mut issues: Vec<String> = Vec::new();
     if svc_exists("SecurityHealthService") {
         let s = svc_start("SecurityHealthService");
-        if s != Some(2) {
+        if s != Some(2) && s != Some(3) {
             issues.push(format!("служба SecurityHealthService: {}", start_label(s)));
         }
     } else {
@@ -1331,263 +1454,484 @@ fn apply_vpn_services() -> Result<String, String> {
 
 // ---------- Каталог ----------
 
-pub const FIXES: &[FixDef] = &[
+pub const BUILTIN_FIXES: &[FixDef] = &[
     FixDef {
         id: "windows_update",
         code: "WBUpdatesFull",
         category: FixCategory::Updates,
-        priority: 1,
-        title: "Центр обновления Windows отключён",
+        priority: 13,
+        title: "Полное восстановление \"Обновлений Windows\"",
         description: "Службы обновлений отключены или включена политика NoAutoUpdate — Windows не может проверять и устанавливать обновления.",
         fix_note: "Возвращаем штатный запуск отключённым службам, убираем блокирующие политики и паузу, включаем задачи планировщика и запускаем службы. Без переименования системных DLL и сброса сети.",
-        check: Some(check_windows_update),
-        apply: apply_windows_update,
+        imp: FixImpl::Builtin { check: Some(check_windows_update), apply: apply_windows_update },
     },
     FixDef {
         id: "defender_restore",
         code: "WBDefender",
         category: FixCategory::Security,
-        priority: 1,
-        title: "Защитник Windows отключён",
+        priority: 14,
+        title: "Безопасность Windows (Антивирус, Защитник, Smartscreen)",
         description: "Включены политики DisableAntiSpyware / DisableRealtimeMonitoring или служба WinDefend отключена — защита в реальном времени не работает.",
         fix_note: "Запускаем скрипт BoosterX Defender/enable.bat (снимает политики, возвращает службы, задачи и настройки PolicyManager) и прописываем CoreLocation для SecurityHealth.",
-        check: Some(check_defender_restore),
-        apply: apply_defender_restore,
+        imp: FixImpl::Builtin { check: Some(check_defender_restore), apply: apply_defender_restore },
     },
     FixDef {
         id: "security_health",
         code: "WBDefenderFix",
         category: FixCategory::Security,
-        priority: 2,
-        title: "Отключён значок и центр безопасности Windows",
+        priority: 15,
+        title: "Безопасность Windows. Страница недоступна (пустая)",
         description: "Служба SecurityHealthService отключена или убрана из автозапуска — не открывается «Безопасность Windows» и пропал значок щита в трее.",
         fix_note: "Возвращаем службе SecurityHealthService автозапуск и запускаем её, восстанавливаем запись в Run и разрешение в StartupApproved, при наличии папки SecurityHealth прописываем CoreLocation.",
-        check: Some(check_security_health),
-        apply: apply_security_health,
+        imp: FixImpl::Builtin { check: Some(check_security_health), apply: apply_security_health },
     },
     FixDef {
         id: "uac_dragdrop",
         code: "WBWindows11DragAndDrop",
-        category: FixCategory::Security,
-        priority: 2,
-        title: "В Windows 11 не работает перетаскивание (Drag & Drop)",
+        category: FixCategory::System,
+        priority: 5,
+        title: "Не работает Drag & Drop в Windows 11",
         description: "UAC отключён (EnableLUA = 0). В Windows 11 из-за этого окна не принимают файлы, перетащенные мышью.",
         fix_note: "Включаем UAC (EnableLUA = 1) и драйвер luafv (Start = 2). Настройки UAC не ослабляем.",
-        check: Some(check_uac_dragdrop),
-        apply: apply_uac_dragdrop,
+        imp: FixImpl::Builtin { check: Some(check_uac_dragdrop), apply: apply_uac_dragdrop },
     },
     FixDef {
         id: "iso_mount",
         code: "WBISOMounting",
-        category: FixCategory::System,
-        priority: 2,
-        title: "Не монтируются ISO-образы и виртуальные диски",
+        category: FixCategory::Storage,
+        priority: 6,
+        title: "Монтирование ISO файлов",
         description: "Служба ShellHWDetection (обнаружение оборудования оболочки) отключена или переведена в ручной режим.",
         fix_note: "Переводим службу ShellHWDetection в автозапуск (Start = 2) и запускаем её.",
-        check: Some(check_iso_mount),
-        apply: apply_iso_mount,
+        imp: FixImpl::Builtin { check: Some(check_iso_mount), apply: apply_iso_mount },
     },
     FixDef {
         id: "url_assoc",
         code: "WBInternetShortCut",
-        category: FixCategory::System,
-        priority: 2,
-        title: "Не открываются интернет-ярлыки (.url)",
+        category: FixCategory::Networking,
+        priority: 7,
+        title: "Ярлыки игр не запускаются, без иконок (.URL ассоциация)",
         description: "Нарушена ассоциация файлов .url — Windows не знает, что их должен открывать InternetShortcut.",
         fix_note: "Прописываем для расширения .URL значение по умолчанию «InternetShortcut» напрямую в реестр.",
-        check: Some(check_url_assoc),
-        apply: apply_url_assoc,
+        imp: FixImpl::Builtin { check: Some(check_url_assoc), apply: apply_url_assoc },
     },
     FixDef {
         id: "night_light",
         code: "WBNightLightFix",
-        category: FixCategory::System,
-        priority: 2,
-        title: "Не включается «Ночной свет»",
+        category: FixCategory::Display,
+        priority: 16,
+        title: "Ночной свет 1 (серая кнопка включения)",
         description: "Служба CDPSvc не в автозапуске или вспомогательные службы (NcbService, KeyIso, TokenBroker) отключены — Windows не может применить режим ночного света.",
         fix_note: "Включаем автозапуск CDPSvc и запускаем её, отключённые вспомогательные службы переводим в ручной запуск. Настройки «Ночного света» не сбрасываем.",
-        check: Some(check_night_light),
-        apply: apply_night_light,
+        imp: FixImpl::Builtin { check: Some(check_night_light), apply: apply_night_light },
     },
     FixDef {
         id: "bluetooth_handsfree",
         code: "WBBluetoothHandsFree",
-        category: FixCategory::System,
-        priority: 2,
-        title: "Устройства Bluetooth «Hands-Free» мешают звуку",
+        category: FixCategory::Devices,
+        priority: 8,
+        title: "Плохой звук в Bluetooth наушниках",
         description: "В системе найдены PnP-устройства с именем «Hands-Free» / «Handsfree» — они создают лишнее аудиоустройство и могут перехватывать звук.",
         fix_note: "Отключаем найденные устройства «Hands-Free» через WMI (как в BoosterX).",
-        check: Some(check_bluetooth_handsfree),
-        apply: apply_bluetooth_handsfree,
+        imp: FixImpl::Builtin { check: Some(check_bluetooth_handsfree), apply: apply_bluetooth_handsfree },
     },
     FixDef {
         id: "nvidia_drs",
         code: "WBNvidia3DAccessError",
-        category: FixCategory::System,
-        priority: 3,
-        title: "Ошибка доступа к параметрам 3D NVIDIA",
+        category: FixCategory::Display,
+        priority: 17,
+        title: "Ошибка \"Отказано в доступе\" при применении 3D настроек Nvidia",
         description: "Драйвер NVIDIA установлен, но папка с настройками 3D (ProgramData\\NVIDIA Corporation\\Drs) отсутствует — панель NVIDIA не может сохранить параметры.",
         fix_note: "Создаём папку Drs, только если её нет. Существующие профили NVIDIA не удаляем.",
-        check: Some(check_nvidia_drs),
-        apply: apply_nvidia_drs,
+        imp: FixImpl::Builtin { check: Some(check_nvidia_drs), apply: apply_nvidia_drs },
     },
     FixDef {
         id: "temp_permissions",
         code: "WB25022503 / WB0x80070005",
         category: FixCategory::System,
-        priority: 3,
-        title: "Починить права папки TEMP",
+        priority: 1,
+        title: "Код ошибки 2502 и 2503 MSI",
         description: "Ошибки установки/распаковки из-за поломанных прав на C:\\Windows\\Temp (BoosterX показывает это как два одинаковых исправления FixTemp.bat).",
         fix_note: "Как FixTemp.bat: takeown и icacls возвращают полные права Administrators, SYSTEM, текущему пользователю и Authenticated Users.",
-        check: None,
-        apply: apply_temp_permissions,
-    },
-    FixDef {
-        id: "store_services",
-        code: "WBMicrosoftStoreInstall",
-        category: FixCategory::Store,
-        priority: 2,
-        title: "Службы Microsoft Store отключены",
-        description: "Отключены службы, без которых не работает Магазин (StorSvc, InstallService, ClipSVC, AppXSvc и др.).",
-        fix_note: "Возвращаем штатный запуск службам Магазина, безопасно восстанавливаем Центр обновления и запускаем WSReset.exe -i (сброс/переустановка Магазина).",
-        check: Some(check_store_services),
-        apply: apply_store_install,
+        imp: FixImpl::Builtin { check: None, apply: apply_temp_permissions },
     },
     FixDef {
         id: "store_full_repair",
         code: "WBMicrosoftStoreFullRepair",
-        category: FixCategory::Store,
-        priority: 2,
-        title: "Полная починка Microsoft Store",
+        category: FixCategory::Applications,
+        priority: 19,
+        title: "Полное исправление Microsoft Store",
         description: "Магазин не запускается, зависает или повреждён — требуется глубокая починка пакетов и зависимостей.",
         fix_note: "Запускаем встроенный скрипт BoosterX Repair-MicrosoftStore.ps1 с параметрами -DeepRepair -SkipLaunchCheck -NoElevation (может занять несколько минут).",
-        check: None,
-        apply: apply_store_full_repair,
+        imp: FixImpl::Builtin { check: None, apply: apply_store_full_repair },
     },
     FixDef {
         id: "store_install",
         code: "WBMicrosoftStoreInstall",
-        category: FixCategory::Store,
-        priority: 3,
-        title: "Установка / сброс Microsoft Store",
-        description: "Магазин удалён или нужно сбросить его состояние (WSReset -i).",
+        category: FixCategory::Applications,
+        priority: 20,
+        title: "Microsoft Store отсутствует",
+        description: "Магазин удалён, не запускается или отключены его службы (StorSvc, InstallService, ClipSVC, AppXSvc и др.) — нужны восстановление служб и сброс состояния.",
         fix_note: "Восстанавливаем службы Магазина и Центр обновления, затем запускаем WSReset.exe -i.",
-        check: None,
-        apply: apply_store_install,
+        imp: FixImpl::Builtin { check: Some(check_store_services), apply: apply_store_install },
     },
     FixDef {
         id: "appx_fix",
         code: "WBAppxIncorrect",
-        category: FixCategory::Store,
-        priority: 3,
-        title: "Починка прав WindowsApps / AppX",
+        category: FixCategory::Applications,
+        priority: 12,
+        title: "Ошибка приложения \"Неправильный параметр\"",
         description: "Приложения из Магазина не запускаются или не устанавливаются из-за сломанных прав на C:\\Program Files\\WindowsApps и AppData\\Packages.",
         fix_note: "Запускаем встроенный скрипт BoosterX appxfixer.ps1 от имени SYSTEM (сначала делает резервную копию прав через icacls /save; может занять несколько минут).",
-        check: None,
-        apply: apply_appx_fix,
+        imp: FixImpl::Builtin { check: None, apply: apply_appx_fix },
     },
     FixDef {
         id: "vpn_services",
         code: "WBWARP",
-        category: FixCategory::Network,
-        priority: 3,
-        title: "Не работают VPN / интернет-подключения",
+        category: FixCategory::Networking,
+        priority: 22,
+        title: "WARP",
         description: "Отключены службы, нужные для VPN и сетевых подключений (BFE, IKEEXT, RasMan, SstpSvc, PolicyAgent, WinHttpAutoProxySvc и др.).",
         fix_note: "Возвращаем штатный тип запуска службам из списка BoosterX (WillBrakeLoc = WBVPN) и запускаем автоматические.",
-        check: Some(check_vpn_services),
-        apply: apply_vpn_services,
+        imp: FixImpl::Builtin { check: Some(check_vpn_services), apply: apply_vpn_services },
     },
     FixDef {
         id: "vanguard_cfg",
         code: "Vanguard requires CFG enabled (Valorant)",
-        category: FixCategory::Games,
-        priority: 2,
-        title: "Valorant / Vanguard: требуется CFG",
+        category: FixCategory::Gaming,
+        priority: 9,
+        title: "Vanguard requires CFG enabled (Valorant)",
         description: "Vanguard установлен, но для vgc.exe не прописаны параметры управления потоком (CFG) — игра не запускается.",
         fix_note: "Прописываем в Image File Execution Options для vgc.exe значения MitigationOptions, MitigationAuditOptions и EAFModules (как в BoosterX).",
-        check: Some(check_vanguard_cfg),
-        apply: apply_vanguard_cfg,
+        imp: FixImpl::Builtin { check: Some(check_vanguard_cfg), apply: apply_vanguard_cfg },
     },
     FixDef {
         id: "bluestacks_autostart",
         code: "WBBlueStacks",
-        category: FixCategory::Games,
-        priority: 3,
-        title: "BlueStacks Services не запускается автоматически",
+        category: FixCategory::Gaming,
+        priority: 11,
+        title: "Не запускается движок виртуализации в BlueStacks",
         description: "Автозапуск BlueStacks Services отключён (запись убрана в Run\\Disabled или задача BlueStacksHelper_nxt отключена).",
         fix_note: "Удаляем запись из Run\\Disabled, возвращаем BlueStacks Services в Run с ключом --hidden и включаем задачу BlueStacksHelper_nxt.",
-        check: Some(check_bluestacks),
-        apply: apply_bluestacks,
+        imp: FixImpl::Builtin { check: Some(check_bluestacks), apply: apply_bluestacks },
     },
     FixDef {
         id: "wsl3",
         code: "WBWSL3",
-        category: FixCategory::Games,
+        category: FixCategory::Virtualization,
         priority: 3,
-        title: "Включить WSL и Hyper-V",
+        title: "Linux (WSL2), WSA (Android Studio), Docker",
         description: "Нужны WSL, виртуальная машина Windows или Hyper-V (например, для WSL2/эмуляторов), но компоненты Windows отключены.",
         fix_note: "Через DISM включаем VirtualMachinePlatform, Microsoft-Windows-Subsystem-Linux, Hyper-V и HostGuardian, затем включаем виртуальные устройства (CompositeBus, umbus, vdrvroot, NdisVirtualBus). Нужна перезагрузка.",
-        check: None,
-        apply: apply_wsl3,
+        imp: FixImpl::Builtin { check: None, apply: apply_wsl3 },
     },
     FixDef {
         id: "eac_vbs",
         code: "WBPatchedWindowsLoaderEAC",
-        category: FixCategory::Security,
-        priority: 4,
-        title: "Включить VBS и HVCI (для EAC-игр)",
+        category: FixCategory::Gaming,
+        priority: 10,
+        title: "EAC Защита от исправлений ядра отключена",
         description: "Игры с Easy Anti-Cheat на «пропатченном» Windows Loader требуют включённой виртуализации безопасности (VBS) и целостности кода (HVCI).",
         fix_note: "Включаем EnableVirtualizationBasedSecurity = 1 и HypervisorEnforcedCodeIntegrity\\Enabled = 1. Нужна перезагрузка.",
-        check: None,
-        apply: apply_eac_vbs,
+        imp: FixImpl::Builtin { check: None, apply: apply_eac_vbs },
     },
     FixDef {
         id: "mstsc",
         code: "WBMSTSC",
-        category: FixCategory::Network,
+        category: FixCategory::Networking,
         priority: 4,
-        title: "Восстановить удалённый рабочий стол (RDP)",
+        title: "Не работает mstsc.exe",
         description: "Удалённый рабочий стол запрещён политикой fDenyTSConnections или службы RDP отключены.",
         fix_note: "Ставим fDenyTSConnections = 0 (разрешаем RDP), возвращаем службам RDPDR, TermService, UmRdpService ручной запуск и запускаем TermService/UmRdpService. Без DISM-компонента, которого нет в Windows 10/11 Client.",
-        check: None,
-        apply: apply_mstsc,
+        imp: FixImpl::Builtin { check: None, apply: apply_mstsc },
     },
     FixDef {
         id: "sfc_scan",
         code: "WB0x80004002",
         category: FixCategory::System,
-        priority: 4,
-        title: "Проверка целостности системных файлов (SFC)",
+        priority: 2,
+        title: "0x80004002",
         description: "Ошибки Windows, повреждённые системные файлы, сбои после обновлений.",
         fix_note: "Запускаем sfc.exe /scannow (может занять 5–15 минут; окно скрыто, результат появится в тосте).",
-        check: None,
-        apply: apply_sfc_scan,
+        imp: FixImpl::Builtin { check: None, apply: apply_sfc_scan },
     },
     FixDef {
         id: "night_light_reset",
         code: "WBNightLightFix2",
-        category: FixCategory::System,
-        priority: 5,
-        title: "Сбросить настройки «Ночного света»",
+        category: FixCategory::Display,
+        priority: 18,
+        title: "Ночной свет 2 (кнопка работает, но сама функция нет)",
         description: "«Ночной свет» включён, но не меняет экран / зависло состояние режима.",
         fix_note: "Записываем стандартные значения BlueLightDefault.bat в CloudStore (сбрасывает текущие настройки ночного света к значениям по умолчанию).",
-        check: None,
-        apply: apply_night_light_reset,
+        imp: FixImpl::Builtin { check: None, apply: apply_night_light_reset },
     },
 ];
 
+// ---------- Динамические исправления (из данных BoosterX) ----------
+
+fn check_dynamic(
+    def: &FixDef,
+    services: &[(&'static str, u32)],
+    _regs: &[RegDefault],
+    special: &str,
+) -> Option<String> {
+    let mut issues: Vec<String> = Vec::new();
+    for &(name, _) in services {
+        if svc_exists(name) && svc_start(name) == Some(4) {
+            issues.push(format!("отключена служба {}", name));
+        }
+    }
+    if special.contains("security_health") {
+        let run_ok = sys::reg_get_str(
+            Hive::Hklm,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "SecurityHealth",
+        )
+        .map(|s| s.to_lowercase().contains("securityhealthsystray.exe"))
+        .unwrap_or(false);
+        if !run_ok {
+            issues.push("нет автозапуска SecurityHealthSystray".into());
+        }
+    }
+    match def.code {
+        "WBFaceItAc" => {
+            let vbs = sys::reg_get_num(
+                Hive::Hklm,
+                "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard",
+                "EnableVirtualizationBasedSecurity",
+            );
+            let hvci = sys::reg_get_num(
+                Hive::Hklm,
+                "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+                "Enabled",
+            );
+            if vbs == Some(0) || hvci == Some(0) {
+                issues.push("VBS/HVCI отключены (применён твик VBS)".into());
+            }
+        }
+        "WBALTTAB" => {
+            let fse = sys::reg_get_num(
+                Hive::Hkcu,
+                "System\\GameConfigStore",
+                "GameDVR_FSEBehavior",
+            );
+            let honor = sys::reg_get_num(
+                Hive::Hkcu,
+                "System\\GameConfigStore",
+                "GameDVR_DXGIHonorFSEWindowsCompatible",
+            );
+            if fse == Some(2) || honor == Some(1) {
+                issues.push("применён твик FSO2 (меняет поведение ALT+TAB)".into());
+            }
+        }
+        "WBSMOOTHFONT" => {
+            let fs = sys::reg_get_str(Hive::Hkcu, "Control Panel\\Desktop", "FontSmoothing");
+            if fs.as_deref() == Some("0") {
+                issues.push("сглаживание шрифтов отключено (FontSmoothing = 0)".into());
+            }
+        }
+        "WBXBOX" => {
+            let base = "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\";
+            for prof in ["PublicProfile", "DomainProfile", "StandardProfile"] {
+                let p = format!("{}{}", base, prof);
+                if sys::reg_get_num(Hive::Hklm, &p, "EnableFirewall") == Some(0) {
+                    issues.push(format!("брандмауэр отключён ({})", prof));
+                }
+            }
+        }
+        "WBEAGamesLaunch" => {
+            let base = "SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat";
+            if sys::reg_get_num(Hive::Hklm, base, "DisableEngine") == Some(1)
+                || sys::reg_get_num(Hive::Hklm, base, "SbEnable") == Some(0)
+                || sys::reg_get_num(Hive::Hklm, base, "DisablePCA") == Some(1)
+            {
+                issues.push("применён твик совместимости приложений (ApplicationCompatibility)".into());
+            }
+        }
+        "WBCrossDeviceResume" => {
+            for (hive, path) in [
+                (
+                    Hive::Hklm,
+                    "SOFTWARE\\Microsoft\\PolicyManager\\current\\device\\Connectivity",
+                ),
+                (
+                    Hive::Hkcu,
+                    "Software\\Microsoft\\PolicyManager\\current\\device\\Connectivity",
+                ),
+                (
+                    Hive::Hkcu,
+                    "Software\\Microsoft\\PolicyManager\\current\\user\\Connectivity",
+                ),
+            ] {
+                if sys::reg_get_num(hive, path, "DisableCrossDeviceResume") == Some(1) {
+                    issues.push("политика CrossDeviceResume отключена (1)".into());
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    if issues.is_empty() {
+        None
+    } else {
+        Some(issues.join("; "))
+    }
+}
+
+fn apply_vbs_defaults() {
+    for key in [
+        "HypervisorEnforcedCodeIntegrity",
+        "KernelShadowStacks",
+        "CredentialGuard",
+    ] {
+        let path = format!(
+            "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\{}",
+            key
+        );
+        let _ = sys::reg_delete_key_all(Hive::Hklm, &path);
+    }
+    let _ = sys::reg_set_u32(
+        Hive::Hklm,
+        "SYSTEM\\CurrentControlSet\\Control\\Lsa",
+        "RunAsPPL",
+        2,
+    );
+    let _ = sys::reg_delete_val(
+        Hive::Hklm,
+        "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard",
+        "EnableVirtualizationBasedSecurity",
+    );
+}
+
+fn apply_dynamic(
+    def: &FixDef,
+    services: &[(&'static str, u32)],
+    regs: &[RegDefault],
+    special: &str,
+) -> Result<String, String> {
+    let (changed, mut errs) = restore_services(services);
+    for &(name, want) in services {
+        if want == 2 && svc_exists(name) {
+            start_svc(name);
+        }
+    }
+    let mut reg_ok = 0usize;
+    for r in regs {
+        let hive = if r.hive == 0 { Hive::Hkcu } else { Hive::Hklm };
+        let res = match r.kind {
+            RegKind::Delete => sys::reg_delete_val(hive, r.path, r.name),
+            RegKind::U32 => match r.value.trim().parse::<u32>() {
+                Ok(v) => sys::reg_set_u32(hive, r.path, r.name, v),
+                Err(_) => Err(format!("не число: {}", r.value)),
+            },
+            RegKind::Str => sys::reg_set_str(hive, r.path, r.name, r.value),
+            RegKind::ExpandStr => sys::reg_set_expand_str(hive, r.path, r.name, r.value),
+            RegKind::Binary => sys::reg_set_binary(hive, r.path, r.name, &hex_bytes(r.value)),
+        };
+        match res {
+            Ok(()) => reg_ok += 1,
+            Err(e) => {
+                if errs.len() < 4 {
+                    errs.push(e);
+                }
+            }
+        }
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    if !changed.is_empty() {
+        notes.push(format!("службы: {}", changed.join(", ")));
+    }
+    if reg_ok > 0 {
+        notes.push(format!("параметров сброшено: {}", reg_ok));
+    }
+    if special.contains("vbs_defaults") {
+        apply_vbs_defaults();
+        notes.push("настройки VBS/HVCI сброшены".into());
+    }
+    if special.contains("mdm_crossdevice") {
+        for (hive, path) in [
+            (
+                Hive::Hklm,
+                "SOFTWARE\\Microsoft\\PolicyManager\\current\\device\\Connectivity",
+            ),
+            (
+                Hive::Hkcu,
+                "Software\\Microsoft\\PolicyManager\\current\\device\\Connectivity",
+            ),
+            (
+                Hive::Hkcu,
+                "Software\\Microsoft\\PolicyManager\\current\\user\\Connectivity",
+            ),
+        ] {
+            let _ = sys::reg_delete_val(hive, path, "DisableCrossDeviceResume");
+        }
+        notes.push("политика CrossDeviceResume сброшена".into());
+    }
+    if special.contains("security_health") {
+        let _ = sys::reg_set_binary(
+            Hive::Hklm,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+            "SecurityHealth",
+            &[0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        start_svc("SecurityHealthService");
+        notes.push("автозапуск SecurityHealth восстановлен".into());
+    }
+
+    let mut msg = if notes.is_empty() {
+        format!("«{}»: изменения не требовались.", def.title)
+    } else {
+        format!("Исправлено: {}.", notes.join("; "))
+    };
+    if !errs.is_empty() {
+        msg.push_str(&format!(" Замечания: {}.", errs.join("; ")));
+    }
+    if special.contains("vbs_defaults") {
+        msg.push_str(" Нужна перезагрузка ПК.");
+    }
+    Ok(msg)
+}
+
+static CATALOG: OnceLock<Vec<FixDef>> = OnceLock::new();
+
+/// Полный каталог: 21 встроенное (популярное) исправление + динамические из BoosterX.
+pub fn catalog() -> &'static [FixDef] {
+    CATALOG.get_or_init(|| {
+        let mut v: Vec<FixDef> = Vec::with_capacity(BUILTIN_FIXES.len() + DYN_FIXES.len());
+        v.extend_from_slice(BUILTIN_FIXES);
+        for d in DYN_FIXES {
+            v.push(FixDef {
+                id: d.key,
+                code: d.key,
+                category: d.category,
+                priority: 100,
+                title: d.title,
+                description: d.description,
+                fix_note: d.fix_note,
+                imp: FixImpl::Dynamic {
+                    services: d.services,
+                    regs: d.regs,
+                    special: d.special,
+                },
+            });
+        }
+        v
+    })
+}
+
 pub fn scan() -> Vec<FoundFix> {
-    FIXES
+    catalog()
         .iter()
         .filter_map(|def| {
-            let check = def.check?;
-            check().map(|detail| FoundFix { def, detail })
+            def.run_check()
+                .map(|detail| FoundFix { def, detail })
         })
         .collect()
 }
 
 pub fn find(id: &str) -> Option<&'static FixDef> {
-    FIXES.iter().find(|f| f.id == id)
+    catalog().iter().find(|f| f.id == id)
 }
 
 #[cfg(test)]
@@ -1595,29 +1939,126 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_ids_unique_and_scan_runs() {
+    fn catalog_is_complete_and_scan_runs() {
+        let cat = catalog();
+        let builtin = cat.iter().filter(|d| d.is_builtin()).count();
+        let dynamic = cat.len() - builtin;
+        assert_eq!(builtin, BUILTIN_FIXES.len());
+        assert_eq!(dynamic, DYN_FIXES.len());
+        assert_eq!(builtin, 21);
+        assert_eq!(dynamic, 180);
+        println!(
+            "каталог: всего {}, встроенных {}, динамических {}",
+            cat.len(),
+            builtin,
+            dynamic
+        );
+
         let mut seen = std::collections::HashSet::new();
-        for f in FIXES {
-            assert!(seen.insert(f.id), "повторяется id {}", f.id);
-            assert!(!f.title.is_empty() && !f.description.is_empty() && !f.fix_note.is_empty());
-            assert!(FixCategory::ALL.contains(&f.category));
-            assert!(find(f.id).is_some());
-            println!(
-                "{} [{}, приоритет {}] проверка={} — {}",
-                f.id,
-                f.category.label(),
-                f.priority,
-                if f.check.is_some() { "да" } else { "нет" },
-                f.title
-            );
+        for d in cat {
+            assert!(seen.insert(d.id), "повторяется id {}", d.id);
+            assert!(!d.title.trim().is_empty(), "пустой заголовок у {}", d.id);
+            assert!(!d.description.trim().is_empty(), "пустое описание у {}", d.id);
+            assert!(!d.fix_note.trim().is_empty(), "пустая подсказка у {}", d.id);
+            assert!(FixCategory::ALL.contains(&d.category));
+            assert!(find(d.id).is_some());
+            if !d.is_builtin() {
+                if let FixImpl::Dynamic {
+                    services,
+                    regs,
+                    special,
+                } = d.imp
+                {
+                    assert!(
+                        !services.is_empty() || !regs.is_empty() || !special.is_empty(),
+                        "динамическое исправление {} ничего не делает",
+                        d.id
+                    );
+                } else {
+                    panic!("динамическое исправление {} помечено как Builtin", d.id);
+                }
+            }
         }
-        for cat in FixCategory::ALL {
-            assert!(!cat.label().is_empty() && !cat.icon().is_empty());
+        // В каждой из 12 категорий есть хотя бы одно исправление.
+        for catg in FixCategory::ALL {
+            let n = catalog().iter().filter(|d| d.category == catg).count();
+            assert!(n > 0, "категория {} пуста", catg.label());
+            assert!(!catg.label().is_empty() && !catg.icon().is_empty());
+            assert!(!FixView::Category(catg).label().is_empty());
         }
+        // Счётчики левого меню.
+        assert_eq!(
+            view_count(FixView::Popular, &[]),
+            builtin
+        );
+        assert_eq!(view_count(FixView::All, &[]), cat.len());
+
         let found = scan();
         for f in &found {
             println!("найдено: {} — {}", f.def.id, f.detail);
         }
+        assert_eq!(view_count(FixView::Possible, &found), found.len());
+    }
+
+    #[test]
+    fn filtering_and_sorting_work() {
+        let found = scan();
+        let total = catalog().len();
+        let builtin = catalog().iter().filter(|d| d.is_builtin()).count();
+
+        // «Популярные» — только встроенные, «Все исправления» — весь каталог.
+        let popular = list(FixView::Popular, FixSort::Priority, &found);
+        assert_eq!(popular.len(), builtin);
+        assert!(popular.iter().all(|d| d.is_builtin()));
+        let all = list(FixView::All, FixSort::Priority, &found);
+        assert_eq!(all.len(), total);
+        for w in all.windows(2) {
+            assert!(w[0].priority <= w[1].priority, "сортировка по важности нарушена");
+        }
+
+        // Можно выбрать все 12 категорий и получить непустой отфильтрованный список.
+        let mut sum = 0usize;
+        for cat in FixCategory::ALL {
+            let part = list(FixView::Category(cat), FixSort::Priority, &found);
+            assert!(!part.is_empty());
+            assert!(part.iter().all(|d| d.category == cat));
+            assert_eq!(part.len(), view_count(FixView::Category(cat), &found));
+            sum += part.len();
+        }
+        assert_eq!(sum, total);
+
+        // По названию — алфавитный порядок.
+        let by_name = list(FixView::All, FixSort::Name, &found);
+        for w in by_name.windows(2) {
+            assert!(w[0].title.to_lowercase() <= w[1].title.to_lowercase());
+        }
+        // По категории — неубывание номера категории.
+        let by_cat = list(FixView::All, FixSort::Category, &found);
+        for w in by_cat.windows(2) {
+            assert!(cat_order(w[0].category) <= cat_order(w[1].category));
+        }
+        // «Возможные проблемы» — только найденные.
+        let possible = list(FixView::Possible, FixSort::Priority, &found);
+        assert_eq!(possible.len(), found.len());
+        assert!(possible.iter().all(|d| found.iter().any(|f| f.def.id == d.id)));
+        assert!(list(FixView::Possible, FixSort::Priority, &[]).is_empty());
+
+        // «Сначала найденные».
+        if !found.is_empty() {
+            let by_status = list(FixView::All, FixSort::Status, &found);
+            assert!(found.iter().any(|f| f.def.id == by_status[0].id));
+        }
+        // Синтетическая находка для проверки сортировки независимо от системы.
+        let target = catalog().last().unwrap();
+        let fake = vec![FoundFix {
+            def: target,
+            detail: "тест".into(),
+        }];
+        let by_status = list(FixView::All, FixSort::Status, &fake);
+        assert_eq!(by_status[0].id, target.id);
+        assert_eq!(by_status.len(), total);
+        let possible = list(FixView::Possible, FixSort::Priority, &fake);
+        assert_eq!(possible.len(), 1);
     }
 
     #[test]
@@ -1655,60 +2096,6 @@ mod tests {
         );
         sys::reg_delete_key_all(Hive::Hklm, vanguard_ifeo()).expect("cleanup vgc IFEO");
         assert!(!sys::reg_key_exists(Hive::Hklm, vanguard_ifeo()));
-    }
-
-    #[test]
-    fn filtering_and_sorting_work() {
-        let found = scan();
-        // «Все» без фильтра — весь каталог.
-        let all = list(FixesTab::All, None, FixSort::Priority, &found);
-        assert_eq!(all.len(), FIXES.len());
-        for w in all.windows(2) {
-            assert!(w[0].priority <= w[1].priority, "сортировка по важности нарушена");
-        }
-        // Фильтр по каждой категории.
-        for cat in FixCategory::ALL {
-            let part = list(FixesTab::All, Some(cat), FixSort::Priority, &found);
-            assert!(part.iter().all(|d| d.category == cat));
-            assert_eq!(
-                part.len(),
-                FIXES.iter().filter(|d| d.category == cat).count()
-            );
-        }
-        // По названию — алфавитный порядок.
-        let by_name = list(FixesTab::All, None, FixSort::Name, &found);
-        for w in by_name.windows(2) {
-            assert!(w[0].title.to_lowercase() <= w[1].title.to_lowercase());
-        }
-        // По категории — неубывание номера категории.
-        let by_cat = list(FixesTab::All, None, FixSort::Category, &found);
-        for w in by_cat.windows(2) {
-            assert!(cat_order(w[0].category) <= cat_order(w[1].category));
-        }
-        // «Найденные» — только найденные, пустой список при отсутствии находок.
-        let found_only = list(FixesTab::Found, None, FixSort::Priority, &found);
-        assert_eq!(found_only.len(), found.len());
-        assert!(found_only.iter().all(|d| found.iter().any(|f| f.def.id == d.id)));
-        assert!(list(FixesTab::Found, None, FixSort::Priority, &[]).is_empty());
-        // «Сначала найденные»: если что-то найдено, первый элемент — найденный.
-        if !found.is_empty() {
-            let by_status = list(FixesTab::All, None, FixSort::Status, &found);
-            assert!(found.iter().any(|f| f.def.id == by_status[0].id));
-            // Последний элемент при неполном покрытии не найден (если есть ненайденные).
-            if found.len() < FIXES.len() {
-                let last = by_status.last().unwrap();
-                assert!(!found.iter().any(|f| f.def.id == last.id));
-            }
-        }
-        // Синтетическая находка для проверки сортировки независимо от системы.
-        let target = &FIXES[FIXES.len() - 1];
-        let fake = vec![FoundFix {
-            def: target,
-            detail: "тест".into(),
-        }];
-        let by_status = list(FixesTab::All, None, FixSort::Status, &fake);
-        assert_eq!(by_status[0].id, target.id);
-        assert_eq!(by_status.len(), FIXES.len());
     }
 
     /// Проверка запуска PowerShell от SYSTEM через временную задачу (тот же

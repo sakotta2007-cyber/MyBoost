@@ -2,6 +2,7 @@
 
 mod cleanup;
 mod fixes;
+mod fixes_catalog;
 mod games;
 mod power;
 mod sys;
@@ -22,7 +23,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular;
 use sys::{StartupSource, SvcAction, SvcInfo, StartupItem, SystemInfo};
-use fixes::{FixSort, FixesTab};
+use fixes::{FixSort, FixView};
 use uninstall::{AppEntry, UninstallReport};
 
 // ---------- палитра (графит + холодный сине-фиолетовый акцент) ----------
@@ -118,6 +119,8 @@ const SIDEBAR_W: f32 = 236.0;
 /// Ширина панели категорий и зазор до карточек на вкладке «Оптимизация».
 const TWEAK_CAT_W: f32 = 232.0;
 const TWEAK_CAT_GAP: f32 = 16.0;
+/// Ширина левой панели вкладки «Исправления» (чуть шире из-за длинных названий пунктов).
+const FIX_CAT_W: f32 = 252.0;
 
 #[derive(Clone)]
 struct TweakRow {
@@ -413,11 +416,11 @@ struct App {
     fix_scan_busy: bool,
     /// id исправления, которое применяется прямо сейчас.
     fix_busy: Option<&'static str>,
-    /// Активная подвкладка «Исправлений»: найденные или весь каталог.
-    fixes_tab: FixesTab,
-    /// Фильтр по категории исправлений (`None` — все категории).
-    fixes_cat: Option<fixes::FixCategory>,
+    /// Выбранный пункт меню «Исправлений»: Популярные / Все / Возможные проблемы / категория.
+    fix_view: FixView,
     fixes_sort: FixSort,
+    /// Раскрытые карточки исправлений (по id).
+    fix_expanded: HashSet<&'static str>,
 }
 
 fn app_icon() -> std::sync::Arc<egui::viewport::IconData> {
@@ -1675,80 +1678,6 @@ enum CleanupCardAction {
     Clean,
 }
 
-/// Маленькая кнопка-фильтр для категорий на вкладке «Исправления».
-fn fix_filter_chip(
-    ui: &mut Ui,
-    icon: &str,
-    label: &str,
-    count: Option<usize>,
-    active: bool,
-) -> egui::Response {
-    let text = match count {
-        Some(c) => format!("{} {}", label, c),
-        None => label.to_string(),
-    };
-    let text_col = if active { Color32::WHITE } else { TEXT };
-    let icon_col = if active { Color32::WHITE } else { ACCENT_LIGHT };
-    let font = if active {
-        font_bold(12.5)
-    } else {
-        FontId::proportional(12.5)
-    };
-    let galley = ui.painter().layout_no_wrap(text, font, text_col);
-    let w = 12.0 + 15.0 + 6.0 + galley.size().x + 12.0;
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-    if response.has_focus()
-        && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter))
-    {
-        response.mark_changed();
-    }
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let (fill, border) = if active {
-        (ACCENT, ACCENT_LIGHT)
-    } else if response.hovered() {
-        (CARD_HOVER, Color32::from_rgb(70, 82, 125))
-    } else {
-        (CARD, LINE)
-    };
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(8), fill);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    p.text(
-        Pos2::new(rect.left() + 12.0 + 7.5, rect.center().y),
-        Align2::CENTER_CENTER,
-        icon,
-        widgets::icon_font(13.5),
-        icon_col,
-    );
-    p.galley(
-        Pos2::new(
-            rect.left() + 12.0 + 15.0 + 6.0,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        text_col,
-    );
-    response
-}
-
-fn fix_category_color(c: fixes::FixCategory) -> Color32 {
-    match c {
-        fixes::FixCategory::System => ACCENT_LIGHT,
-        fixes::FixCategory::Security => CYAN,
-        fixes::FixCategory::Updates => YELLOW,
-        fixes::FixCategory::Store => GREEN,
-        fixes::FixCategory::Games => Color32::from_rgb(192, 132, 252),
-        fixes::FixCategory::Network => Color32::from_rgb(96, 165, 250),
-    }
-}
-
 fn cleanup_risk_color(risk: cleanup::Risk) -> Color32 {
     match risk {
         cleanup::Risk::Low => GREEN,
@@ -2566,9 +2495,9 @@ impl App {
             found_fixes: Vec::new(),
             fix_scan_busy: false,
             fix_busy: None,
-            fixes_tab: FixesTab::Found,
-            fixes_cat: None,
+            fix_view: FixView::Popular,
             fixes_sort: FixSort::Priority,
+            fix_expanded: HashSet::new(),
         };
         app.reload_tweaks();
         app.spawn_power_schemes();
@@ -2698,7 +2627,7 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = match fixes::find(id) {
-                Some(def) => (def.apply)(),
+                Some(def) => def.run_apply(),
                 None => Err("исправление не найдено".into()),
             };
             let _ = tx.send(Msg::FixDone(result));
@@ -5503,304 +5432,435 @@ impl App {
     // ---------- Исправления ----------
 
     fn fixes_page(&mut self, ui: &mut Ui) {
-        let total_found = self.found_fixes.len();
-        let total_all = fixes::FIXES.len();
-        let mut rescan = false;
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height().max(240.0);
+        let right_w = (avail_w - FIX_CAT_W - TWEAK_CAT_GAP).max(260.0);
 
-        ui.horizontal(|ui| {
-            let r1 = dispatcher_tab_pill(
-                ui,
-                regular::WARNING,
-                "Найденные",
-                Some(total_found),
-                self.fixes_tab == FixesTab::Found,
-            );
-            if r1.clicked() || r1.changed() {
-                self.fixes_tab = FixesTab::Found;
-            }
-            let r2 = dispatcher_tab_pill(
-                ui,
-                regular::FIRST_AID_KIT,
-                "Все исправления",
-                Some(total_all),
-                self.fixes_tab == FixesTab::All,
-            );
-            if r2.clicked() || r2.changed() {
-                self.fixes_tab = FixesTab::All;
-            }
-            if self.fix_scan_busy {
-                ui.spinner();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new(format!("{}  Проверить снова", regular::STETHOSCOPE))
-                        .size(13.0)
-                        .color(TEXT),
-                )
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, LINE))
-                .corner_radius(CornerRadius::same(9));
-                if ui.add_enabled(!self.fix_scan_busy, btn).clicked() {
-                    rescan = true;
-                }
-                let (txt, col) = if self.fix_scan_busy && total_found == 0 {
-                    ("Проверяем систему…".to_string(), MUTED)
-                } else if total_found == 0 {
-                    ("Проблем не найдено".to_string(), GREEN)
-                } else {
-                    (format!("Найдено проблем: {}", total_found), YELLOW)
-                };
-                ui.add_space(8.0);
-                ui.label(RichText::new(txt).size(12.5).color(col));
-            });
-        });
-        if rescan {
-            self.fix_scan_busy = true;
-            self.spawn_fixes_scan();
-        }
-
-        // Категории (фильтр) + сортировка.
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if fix_filter_chip(ui, regular::DOTS_THREE, "Все категории", None, self.fixes_cat.is_none()).clicked() {
-                self.fixes_cat = None;
-            }
-            for cat in fixes::FixCategory::ALL {
-                let cnt = match self.fixes_tab {
-                    FixesTab::Found => self
-                        .found_fixes
-                        .iter()
-                        .filter(|f| f.def.category == cat)
-                        .count(),
-                    FixesTab::All => fixes::FIXES.iter().filter(|f| f.category == cat).count(),
-                };
-                let active = self.fixes_cat == Some(cat);
-                if fix_filter_chip(ui, cat.icon(), cat.label(), Some(cnt), active).clicked() {
-                    self.fixes_cat = if active { None } else { Some(cat) };
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("fixes_sort")
-                    .selected_text(format!(
-                        "{}  {}",
-                        regular::ARROWS_DOWN_UP,
-                        self.fixes_sort.label()
-                    ))
-                    .width(176.0)
-                    .show_ui(ui, |ui| {
-                        for s in FixSort::ALL {
-                            if ui.selectable_label(self.fixes_sort == s, s.label()).clicked() {
-                                self.fixes_sort = s;
-                            }
-                        }
-                    });
-                ui.label(RichText::new("Сортировка:").size(12.0).color(MUTED));
-            });
-        });
-        ui.add_space(10.0);
-
-        let show_found = self.fixes_tab == FixesTab::Found;
-        let cat_filter = self.fixes_cat;
-        let sort = self.fixes_sort;
+        let selected_view = self.fix_view;
+        let sort_now = self.fixes_sort;
         let scanning = self.fix_scan_busy;
         let busy_id = self.fix_busy;
-
-        let items = fixes::list(self.fixes_tab, cat_filter, sort, &self.found_fixes);
         let found_map: HashMap<&'static str, String> = self
             .found_fixes
             .iter()
             .map(|f| (f.def.id, f.detail.clone()))
             .collect();
-        let mut clicked: Option<&'static str> = None;
-        ScrollArea::vertical()
-            .id_salt("fixes_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if items.is_empty() {
-                    card(ui, card_slim(), |ui| {
-                        ui.horizontal(|ui| {
-                            if scanning && show_found && found_map.is_empty() {
-                                ui.spinner();
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Проверяем систему…")
-                                            .font(font_bold(15.0))
-                                            .color(TEXT),
-                                    );
-                                    ui.label(
-                                        RichText::new("Ищем типичные проблемы Windows")
-                                            .size(12.0)
-                                            .color(MUTED),
-                                    );
-                                });
+        let items = fixes::list(selected_view, sort_now, &self.found_fixes);
+        let expanded = self.fix_expanded.clone();
+
+        let mut views: Vec<FixView> = vec![FixView::Popular, FixView::All, FixView::Possible];
+        views.extend(fixes::FixCategory::ALL.iter().copied().map(FixView::Category));
+        let counts: Vec<(FixView, usize)> = views
+            .into_iter()
+            .map(|v| (v, fixes::view_count(v, &self.found_fixes)))
+            .collect();
+
+        let mut new_view: Option<FixView> = None;
+        let mut new_sort: Option<FixSort> = None;
+        let mut clicked_id: Option<&'static str> = None;
+        let mut expand_toggle: Option<&'static str> = None;
+        let mut rescan = false;
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(TWEAK_CAT_GAP, 0.0);
+
+            // --- левая колонка: меню разделов/категорий и кнопка «Проверить снова» ---
+            ui.allocate_ui_with_layout(
+                Vec2::new(FIX_CAT_W, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(FIX_CAT_W);
+                    ui.set_height(avail_h);
+                    card(ui, card_frame_pad(10.0), |ui| {
+                        ui.set_min_width(FIX_CAT_W - 20.0);
+                        ui.set_min_height(avail_h - 20.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let list_h = (avail_h - 20.0 - 42.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), list_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("fixes_cats_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for (view, count) in &counts {
+                                            let resp = widgets::category_item(
+                                                ui,
+                                                view.icon(),
+                                                &view.label(),
+                                                *count,
+                                                selected_view == *view,
+                                            );
+                                            if resp.clicked() || resp.changed() {
+                                                new_view = Some(*view);
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                        ui.add_space(4.0);
+                        let btn = egui::Button::new(
+                            RichText::new(format!(
+                                "{}  Проверить снова",
+                                regular::STETHOSCOPE
+                            ))
+                            .font(font_bold(13.5))
+                            .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT)
+                        .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                        .corner_radius(CornerRadius::same(10));
+                        let clicked = ui
+                            .add_enabled_ui(!scanning, |ui| {
+                                ui.add_sized([ui.available_width(), 36.0], btn).clicked()
+                            })
+                            .inner;
+                        if clicked {
+                            rescan = true;
+                        }
+                    });
+                },
+            );
+
+            // --- правая колонка: шапка раздела, сортировка и карточки ---
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, avail_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(right_w);
+                    ui.set_height(avail_h);
+                    let found_in_items =
+                        items.iter().filter(|d| found_map.contains_key(d.id)).count();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 9.0;
+                        let (irect, _) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            irect,
+                            CornerRadius::same(9),
+                            tint(ACCENT, 30),
+                        );
+                        ui.painter().text(
+                            irect.center(),
+                            Align2::CENTER_CENTER,
+                            selected_view.icon(),
+                            widgets::icon_font(16.0),
+                            ACCENT_LIGHT,
+                        );
+                        ui.label(
+                            RichText::new(selected_view.label())
+                                .font(font_bold(16.0))
+                                .color(TEXT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let summary = if selected_view == FixView::Possible {
+                                format!("Найдено проблем: {}", items.len())
                             } else {
-                                let (icon, color) = if show_found {
-                                    (regular::CHECK_CIRCLE, GREEN)
-                                } else {
-                                    (regular::INFO, MUTED)
-                                };
-                                ui.label(
-                                    RichText::new(icon).font(widgets::icon_font(28.0)).color(color),
-                                );
-                                ui.add_space(4.0);
-                                let (title, sub) = if show_found && cat_filter.is_some() {
-                                    (
-                                        "В этой категории проблем не найдено",
-                                        "Можно выбрать другую категорию или открыть вкладку «Все исправления».",
-                                    )
-                                } else if show_found {
-                                    (
-                                        "Проблем не найдено",
-                                        "Система в порядке — типичные проблемы, которые умеет исправлять MyBoost, не обнаружены.",
-                                    )
-                                } else if cat_filter.is_some() {
-                                    (
-                                        "В этой категории нет исправлений",
-                                        "Выберите другую категорию или «Все категории».",
-                                    )
-                                } else {
-                                    ("Список исправлений пуст", "")
-                                };
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(title).font(font_bold(15.0)).color(TEXT),
-                                    );
-                                    if !sub.is_empty() {
-                                        ui.label(RichText::new(sub).size(12.0).color(MUTED));
-                                    }
-                                });
-                            }
+                                format!("Найдено {} из {}", found_in_items, items.len())
+                            };
+                            ui.label(RichText::new(summary).size(12.0).color(MUTED));
                         });
                     });
-                    return;
-                }
-                for def in &items {
-                    card(ui, card_slim(), |ui| {
-                        ui.horizontal(|ui| {
-                            let bw = 150.0;
-                            let cw = (ui.available_width() - bw - 56.0).max(160.0);
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                            {
-                                let p = ui.painter();
-                                p.rect_filled(rect, CornerRadius::same(10), ACCENT_SOFT);
-                                p.text(
-                                    rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    regular::FIRST_AID_KIT,
-                                    widgets::icon_font(20.0),
-                                    ACCENT_LIGHT,
-                                );
-                            }
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.set_width(cw);
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(def.title)
-                                            .font(font_bold(15.0))
-                                            .color(TEXT),
-                                    );
-                                    ui.label(
-                                        RichText::new(def.category.label())
-                                            .size(10.5)
-                                            .color(fix_category_color(def.category)),
-                                    );
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(def.description).size(12.5).color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                                if let Some(detail) = found_map.get(def.id) {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "{}  {}",
-                                                regular::WARNING,
-                                                detail
-                                            ))
-                                            .size(12.0)
-                                            .color(YELLOW),
-                                        )
-                                        .wrap(),
-                                    );
-                                } else if def.check.is_some() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "{}  Проверка пройдена — проблема не найдена",
-                                                regular::CHECK_CIRCLE
-                                            ))
-                                            .size(12.0)
-                                            .color(GREEN),
-                                        )
-                                        .wrap(),
-                                    );
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "{}  Профилактическое исправление — доступно всегда",
-                                                regular::INFO
-                                            ))
-                                            .size(12.0)
-                                            .color(CYAN),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{}  {}",
-                                            regular::LIGHTBULB,
-                                            def.fix_note
-                                        ))
-                                        .size(11.5)
-                                        .color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                                let applying = busy_id == Some(def.id);
-                                ui.add_enabled_ui(busy_id.is_none(), |ui| {
-                                    let label = if applying {
-                                        format!("{}  Исправляется…", regular::SPINNER)
-                                    } else {
-                                        format!("{}  Исправить", regular::WRENCH)
-                                    };
-                                    let btn = egui::Button::new(
-                                        RichText::new(label)
-                                            .font(font_bold(12.5))
-                                            .color(WHITE),
-                                    )
-                                    .fill(ACCENT)
-                                    .stroke(Stroke::new(1.0, ACCENT_LIGHT))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(Vec2::new(136.0, 34.0));
-                                    let resp = ui
-                                        .add(btn)
-                                        .on_hover_text(format!("Рецепт BoosterX: {}", def.code));
-                                    if resp.clicked() {
-                                        clicked = Some(def.id);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("fixes_sort")
+                                .selected_text(format!(
+                                    "{}  {}",
+                                    regular::ARROWS_DOWN_UP,
+                                    sort_now.label()
+                                ))
+                                .width(176.0)
+                                .show_ui(ui, |ui| {
+                                    for s in FixSort::ALL {
+                                        if ui.selectable_label(sort_now == s, s.label()).clicked() {
+                                            new_sort = Some(s);
+                                        }
                                     }
                                 });
-                                if applying {
-                                    ui.add_space(2.0);
-                                    ui.spinner();
-                                }
-                            });
+                            ui.label(RichText::new("Сортировка:").size(12.0).color(MUTED));
                         });
                     });
-                    ui.add_space(8.0);
-                }
-            });
-        if let Some(id) = clicked {
+                    ui.add_space(4.0);
+
+                    ScrollArea::vertical()
+                        .id_salt("fixes_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if items.is_empty() {
+                                card(ui, card_frame(), |ui| {
+                                    ui.horizontal(|ui| {
+                                        if scanning && selected_view == FixView::Possible {
+                                            ui.spinner();
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("Проверяем систему…")
+                                                        .font(font_bold(15.0))
+                                                        .color(TEXT),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Ищем типичные проблемы Windows")
+                                                        .size(12.0)
+                                                        .color(MUTED),
+                                                );
+                                            });
+                                        } else if selected_view == FixView::Possible {
+                                            ui.label(
+                                                RichText::new(regular::CHECK_CIRCLE)
+                                                    .font(widgets::icon_font(28.0))
+                                                    .color(GREEN),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("Проблем не найдено")
+                                                        .font(font_bold(15.0))
+                                                        .color(TEXT),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Система в порядке — типичные проблемы, которые умеет исправлять MyBoost, не обнаружены.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                                );
+                                            });
+                                        } else {
+                                            ui.label(
+                                                RichText::new(regular::INFO)
+                                                    .font(widgets::icon_font(28.0))
+                                                    .color(MUTED),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("В этом разделе нет исправлений")
+                                                        .font(font_bold(15.0))
+                                                        .color(TEXT),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Выберите другой раздел в меню слева.",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                                );
+                                            });
+                                        }
+                                    });
+                                });
+                                return;
+                            }
+
+                            for def in &items {
+                                let is_open = expanded.contains(def.id);
+                                let found_detail = found_map.get(def.id);
+                                card(ui, card_frame(), |ui| {
+                                    ui.horizontal(|ui| {
+                                        let right_w = 232.0;
+                                        let col_w =
+                                            (ui.available_width() - right_w).max(180.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(col_w);
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 7.0;
+                                                let (irect, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(24.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    irect,
+                                                    CornerRadius::same(7),
+                                                    tint(ACCENT, 26),
+                                                );
+                                                ui.painter().text(
+                                                    irect.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    def.category.icon(),
+                                                    widgets::icon_font(13.0),
+                                                    ACCENT_LIGHT,
+                                                );
+                                                let title_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(def.title)
+                                                            .font(font_bold(15.0))
+                                                            .color(TEXT),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                );
+                                                let caret = if is_open {
+                                                    regular::CARET_UP
+                                                } else {
+                                                    regular::CARET_DOWN
+                                                };
+                                                let caret_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(caret)
+                                                            .font(widgets::icon_font(13.0))
+                                                            .color(MUTED),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                );
+                                                if title_resp.clicked()
+                                                    || caret_resp.clicked()
+                                                    || title_resp.changed()
+                                                    || caret_resp.changed()
+                                                {
+                                                    expand_toggle = Some(def.id);
+                                                }
+                                            });
+                                            if is_open {
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(def.description)
+                                                            .size(12.5)
+                                                            .color(MUTED),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if let Some(detail) = found_detail {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{}  {}",
+                                                                regular::WARNING,
+                                                                detail
+                                                            ))
+                                                            .size(12.0)
+                                                            .color(YELLOW),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                } else if def.has_check() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{}  Проверка пройдена — проблема не найдена",
+                                                                regular::CHECK_CIRCLE
+                                                            ))
+                                                            .size(12.0)
+                                                            .color(GREEN),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                } else {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{}  Профилактическое исправление — доступно всегда",
+                                                                regular::INFO
+                                                            ))
+                                                            .size(12.0)
+                                                            .color(CYAN),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{}  {}",
+                                                            regular::LIGHTBULB,
+                                                            def.fix_note
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(MUTED),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} · {}",
+                                                        def.category.label(),
+                                                        def.code
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(MUTED),
+                                                );
+                                            }
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let applying = busy_id == Some(def.id);
+                                                ui.add_enabled_ui(busy_id.is_none(), |ui| {
+                                                    let label = if applying {
+                                                        format!(
+                                                            "{}  Исправляется…",
+                                                            regular::SPINNER
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}  Исправить",
+                                                            regular::WRENCH
+                                                        )
+                                                    };
+                                                    let btn = egui::Button::new(
+                                                        RichText::new(label)
+                                                            .font(font_bold(12.5))
+                                                            .color(WHITE),
+                                                    )
+                                                    .fill(ACCENT)
+                                                    .stroke(Stroke::new(1.0, ACCENT_LIGHT))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .min_size(Vec2::new(132.0, 32.0));
+                                                    let resp = ui.add(btn).on_hover_text(format!(
+                                                        "Рецепт BoosterX: {}",
+                                                        def.code
+                                                    ));
+                                                    if resp.clicked() {
+                                                        clicked_id = Some(def.id);
+                                                    }
+                                                });
+                                                if applying {
+                                                    ui.spinner();
+                                                }
+                                                let (txt, col) = if found_detail.is_some() {
+                                                    ("Найдено", YELLOW)
+                                                } else if def.has_check() {
+                                                    ("Нет проблемы", GREEN)
+                                                } else {
+                                                    ("Доступно", CYAN)
+                                                };
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(txt)
+                                                        .font(font_bold(12.0))
+                                                        .color(col),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.add_space(6.0);
+                            }
+                        });
+                },
+            );
+        });
+
+        if let Some(v) = new_view {
+            self.fix_view = v;
+        }
+        if let Some(s) = new_sort {
+            self.fixes_sort = s;
+        }
+        if let Some(id) = expand_toggle {
+            if self.fix_expanded.contains(id) {
+                self.fix_expanded.remove(id);
+            } else {
+                self.fix_expanded.insert(id);
+            }
+        }
+        if rescan {
+            self.fix_scan_busy = true;
+            self.spawn_fixes_scan();
+        }
+        if let Some(id) = clicked_id {
             self.spawn_fix_apply(id);
         }
     }
