@@ -5260,6 +5260,24 @@ impl App {
                     "Загрузка видеокарты (GPU)",
                     &format!("{:.0}%", info.gpu_load_pct),
                 );
+                info_row(
+                    ui,
+                    "Частота чипа (GPU)",
+                    &if info.gpu_core_mhz > 0 {
+                        format!("{} МГц", info.gpu_core_mhz)
+                    } else {
+                        "—".to_string()
+                    },
+                );
+                info_row(
+                    ui,
+                    "Частота памяти (GPU)",
+                    &if info.gpu_mem_mhz > 0 {
+                        format!("{} МГц", info.gpu_mem_mhz)
+                    } else {
+                        "—".to_string()
+                    },
+                );
                 info_row(ui, "План питания", &info.power_plan);
                 info_row(
                     ui,

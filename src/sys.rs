@@ -686,6 +686,10 @@ pub struct SystemInfo {
     pub gpu_name: String,
     /// Загрузка видеокарты, 0–100 % (nvidia-smi или WMI GPU Engine).
     pub gpu_load_pct: f32,
+    /// Текущая частота чипа GPU, МГц (nvidia-smi; 0 — недоступно).
+    pub gpu_core_mhz: u32,
+    /// Текущая частота памяти GPU, МГц (nvidia-smi; 0 — недоступно).
+    pub gpu_mem_mhz: u32,
     pub ram_total_mb: f64,
     pub ram_used_mb: f64,
     /// Свободная (доступная) физическая память, МБ.
@@ -986,8 +990,9 @@ fn performance_memory_mb() -> (f64, f64) {
     (0.0, 0.0)
 }
 
-/// Загрузка GPU в процентах: быстро через `nvidia-smi`, иначе через WMI GPU Engine.
-fn gpu_load_pct() -> f32 {
+/// Метрики GPU за один вызов `nvidia-smi`: (загрузка %, частота чипа МГц, частота памяти МГц).
+/// Если `nvidia-smi` недоступен, загрузка берётся через WMI GPU Engine, частоты — 0.
+fn gpu_metrics() -> (f32, u32, u32) {
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let smi_path = Path::new(&sysroot)
         .join("System32")
@@ -1000,26 +1005,38 @@ fn gpu_load_pct() -> f32 {
     if let Ok((true, out)) = run_hidden(
         &smi,
         &[
-            "--query-gpu=utilization.gpu",
+            "--query-gpu=utilization.gpu,clocks.current.graphics,clocks.current.memory",
             "--format=csv,noheader,nounits",
         ],
     ) {
         if let Some(line) = out.lines().find(|l| !l.trim().is_empty()) {
-            let token = line.split(',').next().unwrap_or("").trim();
-            if let Ok(v) = token.parse::<f32>() {
-                return v.clamp(0.0, 100.0);
+            let mut parts = line.split(',').map(|s| s.trim());
+            if let Some(load_tok) = parts.next() {
+                if let Ok(load) = load_tok.parse::<f32>() {
+                    let core = parts
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let mem = parts
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    return (load.clamp(0.0, 100.0), core, mem);
+                }
             }
         }
     }
     let raw = run_ps(
         "(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | Measure-Object -Property UtilizationPercentage -Sum).Sum",
     );
-    raw.trim()
+    let load = raw
+        .trim()
         .trim_start_matches('\u{feff}')
         .trim()
         .parse::<f32>()
         .unwrap_or(0.0)
-        .clamp(0.0, 100.0)
+        .clamp(0.0, 100.0);
+    (load, 0, 0)
 }
 
 pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
@@ -1072,13 +1089,15 @@ pub fn collect_system(slow: bool, prev: Option<&SystemInfo>) -> SystemInfo {
         0.0
     };
     let (ram_free_mb, ram_cached_mb) = performance_memory_mb();
-    let gpu_load_pct = gpu_load_pct();
+    let (gpu_load_pct, gpu_core_mhz, gpu_mem_mhz) = gpu_metrics();
 
     let mut info = SystemInfo {
         os_name: String::new(),
         cpu_name: String::new(),
         gpu_name: String::new(),
         gpu_load_pct,
+        gpu_core_mhz,
+        gpu_mem_mhz,
         ram_total_mb,
         ram_used_mb,
         ram_free_mb,
